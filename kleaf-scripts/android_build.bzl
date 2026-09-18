@@ -85,6 +85,9 @@ def define_single_android_build(
             else:
                 fail("Library target {} does not match stem {}_".format(t, stem))
 
+    # Use the same external modules for installation and distribution.
+    external_modules = define_techpack_modules(stem, name, variant)
+
     modules = registry.define_modules(
         stem,
         config_fragment,
@@ -93,6 +96,7 @@ def define_single_android_build(
         implicit_config_fragment,
         config_path = config_path,
         library_names = library_names,
+        extra_install_modules = external_modules,
     )
 
     hermetic_genrule(
@@ -401,8 +405,6 @@ def define_single_android_build(
 
         if board_bc_extras:
             dist_data.append("{}_extra_bootconfig".format(stem))
-
-    dist_data.extend(define_techpack_modules(stem, name, variant))
 
     pkg_files(
         name = "{}_dist_files".format(stem),
