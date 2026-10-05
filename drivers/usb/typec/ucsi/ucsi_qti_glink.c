@@ -16,6 +16,11 @@
 #include <linux/soc/qcom/qti_pmic_glink.h>
 
 #include "drivers/usb/typec/ucsi/ucsi.h"
+#include <linux/usb/lenovo_ucsi.h>
+
+/* Port state shared with the analog switches. */
+unsigned int cc_port_num;
+EXPORT_SYMBOL(cc_port_num);
 
 /* PPM specific definitions */
 #define MSG_OWNER_UC			32779
