@@ -385,6 +385,8 @@ def define_single_android_build(
         if gki_module.split("/")[-1] in msm_module_kos
     ]
 
+    dist_data.append("{}/vmlinux.symvers".format(gki_kernel_build))
+
     vendor_dlkm_module_unprotected_list = get_unprotected_vendor_modules_list(stem)
     vendor_unprotected_dlkm = " ".join(vendor_dlkm_module_unprotected_list)
     if vendor_unprotected_dlkm:
