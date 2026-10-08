@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Universal Flash Storage Host Initiated Defrag
  *
@@ -35,170 +34,190 @@
  * The Linux Foundation chooses to take subject only to the GPLv2
  * license terms, and distributes only under these terms.
  */
+#ifndef _QCOM_UFSHID_H
+#define _QCOM_UFSHID_H
 
-#ifndef _UFSHID_H_
-#define _UFSHID_H_
+static int ufshid_stop(struct ufsf_feature *f, bool disable)
+{
+	u32 op = 0;
+	int ret = 0;
 
-#include <linux/interrupt.h>
-#include <linux/sysfs.h>
-#include <linux/blktrace_api.h>
-#include <linux/blkdev.h>
-#include <linux/bitfield.h>
-#include <scsi/scsi_cmnd.h>
-#include <linux/delay.h>
+	if (!f->hid_trigger)
+		return 0;
+	if (disable && !ufsf_ready(f))
+		ret = ufsf_query_attr(f, 0x35, true, &op);
+	f->hid_trigger = false;
+	f->hid_analyze = false;
+	ufsf_release(f);
+	return ret;
+}
 
+static int ufshid_start(struct ufsf_feature *f, u32 op)
+{
+	int ret;
 
-#include "../../../block/blk.h"
+	if (f->hid_trigger)
+		return 0;
+	ret = ufsf_hold(f);
+	if (ret)
+		return ret;
+	ret = ufsf_query_attr(f, 0x37, true, &f->hid_size);
+	if (!ret)
+		ret = ufsf_query_attr(f, 0x35, true, &op);
+	if (ret) {
+		ufsf_release(f);
+		return ret;
+	}
+	f->hid_trigger = true;
+	f->hid_analyze = op == 1;
+	mod_delayed_work(system_freezable_wq, &f->hid_work,
+			 msecs_to_jiffies(f->hid_delay));
+	return 0;
+}
 
-#define UFSHID_VER					0x0303
-#define UFSHID_DD_VER					0x030901
-#define UFSHID_DD_VER_POST				""
+static void ufshid_trigger_work(struct work_struct *work)
+{
+	struct ufsf_feature *f = container_of(to_delayed_work(work),
+					    struct ufsf_feature, hid_work);
+	u32 progress, state;
+	int ret;
 
-#define UFS_FEATURE_SUPPORT_HID_BIT			0x400
+	mutex_lock(&f->lock);
+	down(&f->hba->host_sem);
+	if (!f->hid_trigger || f->reset || f->system_suspending)
+		goto out;
+	if (ufsf_ready(f)) {
+		ufshid_stop(f, false);
+		goto out;
+	}
+	ret = ufsf_query_attr(f, 0x39, false, &state);
+	if (ret || (state != 1 && state != 3)) {
+		ret = ufsf_query_attr(f, 0x38, false, &progress);
+		if (ret || !progress || progress == 100) {
+			ufshid_stop(f, true);
+			goto out;
+		}
+	}
+	queue_delayed_work(system_freezable_wq, &f->hid_work,
+			   msecs_to_jiffies(f->hid_delay));
+out:
+	up(&f->hba->host_sem);
+	mutex_unlock(&f->lock);
+}
 
-#define HID_TRIGGER_WORKER_DELAY_MS_DEFAULT	2000
-#define HID_TRIGGER_WORKER_DELAY_MS_MIN		100
-#define HID_TRIGGER_WORKER_DELAY_MS_MAX		10000
+static ssize_t ufshid_show(struct ufsf_feature *f, const char *name, char *buf)
+{
+	u32 val;
+	u8 idn;
+	int ret;
 
-#define HID_FRAG_LEVEL_MASK		0xF
-#define HID_FRAG_UPDATE_MODE_SHIFT	29
-#define HID_FRAG_UPDATE_STAT_SHIFT	30
-#define HID_EXECUTE_REQ_STAT_SHIFT	31
-#define HID_FRAG_UPDATE_MODE(val)	((val >> HID_FRAG_UPDATE_MODE_SHIFT) & 0x1)
-#define HID_FRAG_UPDATE_STAT(val)	((val >> HID_FRAG_UPDATE_STAT_SHIFT) & 0x1)
-#define HID_EXECUTE_REQ_STAT(val)	((val >> HID_EXECUTE_REQ_STAT_SHIFT) & 0x1)
+	if (!strcmp(name, "execute"))
+		return sysfs_emit(buf, "%u\n", f->hid_trigger && !f->hid_analyze);
+	if (!strcmp(name, "analyze"))
+		return sysfs_emit(buf, "%u\n", f->hid_trigger && f->hid_analyze);
+	if (!strcmp(name, "trigger_interval"))
+		return sysfs_emit(buf, "%u\n", f->hid_delay);
+	if (!strcmp(name, "hid_size"))
+		return sysfs_emit(buf, "%u\n", f->hid_size);
+	if (!strcmp(name, "hid_state")) {
+		static const char * const states[] = {
+			"Analysis Required", "Analysis in Progress", "Defrag Required",
+			"Defrag in Progress", "Defrag Completed", "Defrag is Not Required",
+		};
 
-#define HID_WB_TIMEOUT			(10 * HZ)
-#define HID_MAX_RANGE_CNT		(1 << 8)
+		ret = ufsf_query_attr(f, 0x39, false, &val);
+		if (ret || val >= ARRAY_SIZE(states))
+			return ret ?: -EINVAL;
+		return sysfs_emit(buf, "%s\n", states[val]);
+	}
+	if (!strcmp(name, "debug"))
+		return sysfs_emit(buf, "%u\n", f->debug[UFSF_HID]);
+	if (!strcmp(name, "block_suspend"))
+		return sysfs_emit(buf, "%u\n", f->block_suspend);
+	if (!strcmp(name, "auto_hibern8_enable"))
+		return sysfs_emit(buf, "%u\n", f->auto_hibern8);
+	if (!strcmp(name, "progress_ratio"))
+		idn = 0x38;
+	else if (!strcmp(name, "available_size"))
+		idn = 0x36;
+	else if (!strcmp(name, "debug_op"))
+		idn = 0x35;
+	else
+		return -EINVAL;
+	ret = ufsf_query_attr(f, idn, false, &val);
+	if (ret)
+		return ret;
+	if (idn == 0x36 && val == U32_MAX)
+		return sysfs_emit(buf, "Analysis Required\n");
+	return sysfs_emit(buf, "%u\n", val);
+}
 
-#define HID_SIZE_DEFAULT			0xFFFFFFFF
-#define HID_SIZE_UNIT				4096
-#define KB_PER_HID_SIZE_UNIT			(HID_SIZE_UNIT / 1024)
-#define HID_L2P_DEFRAG_THRESHOLD_DEFAULT	0x0
-#define HID_L2P_MAX_THRESHOLD			0xA
+static int ufshid_store(struct ufsf_feature *f, const char *name, const char *buf)
+{
+	u32 val;
+	bool enable;
+	int ret;
 
-#define HID_L2P_DEFRAG_SUP_MASK			(1 << 0)
-
-#define HID_L2P_DEFRAG_LVL_UNKNOWN		0xB
-
-#define RESULT_NOT_DEFRAG_REQUIRED		1
-
-#define WAIT_HID_RESUME_TIMEOUT			(2 * HZ)
-
-#define HID_DEBUG(hid, msg, args...)					\
-	do { if (hid->hid_debug)					\
-		pr_err("%40s:%3d [%01d%02d%02d] " msg "\n",		\
-		       __func__, __LINE__,				\
-		       hid->hid_trigger,				\
-		       atomic_read(&hid->ufsf->hba->dev->power.usage_count),\
-		       hid->ufsf->hba->clk_gating.active_reqs, ##args);	\
-	} while (0)
-
-enum UFSHID_STATE {
-	HID_NEED_INIT = 0,
-	HID_PRESENT = 1,
-	HID_SUSPEND = 2,
-	HID_FAILED = -2,
-	HID_RESET = -3,
-};
-
-enum UFSHID_DEV_STATE {
-	HID_ANALYSIS_REQUIRED		= 0x0,
-	HID_ANALYSIS_IN_PROGRESS	= 0x1,
-	HID_DEFRAG_REQUIRED		= 0x2,
-	HID_DEFRAG_IN_PROGRESS		= 0x3,
-	HID_DEFRAG_COMPLETION		= 0x4,
-	HID_NUM_DEV_STATES		= 0x5,
-};
-
-enum UFSHID_OP {
-	HID_OP_DISABLE		= 0,
-	HID_OP_ANALYZE		= 1,
-	HID_OP_EXECUTE		= 2,
-	HID_OP_LBA_EXECUTE	= 3,
-	HID_OP_MAX
-};
-
-enum {
-	HID_NO_PARAM	= 0,
-	HID_WITH_PARAM	= 1,
-};
-
-enum {
-	HID_LEV_GRAY	= 0,
-	HID_LEV_GREEN	= 1,
-	HID_LEV_YELLOW	= 2,
-	HID_LEV_RED	= 3,
-	HID_LEV_UNKNOWN	= 4,
-};
-
-struct ufshid_blk_desc {
-	__be32 lba;
-	__be32 blk_cnt;
-} __packed;
-
-struct ufshid_blk_desc_header {
-	__u8 hid_blk_desc_cnt;
-	__u8 reserved[7];
-};
-
-struct ufshid_req {
-	int lun;
-	u8 buf[PAGE_SIZE];
-	size_t buf_size;
-};
-
-struct ufshid_dev {
-	struct ufsf_feature *ufsf;
-
-	unsigned int hid_trigger;   /* default value is false */
-	struct delayed_work hid_trigger_work;
-	unsigned int hid_trigger_delay;
-
-	u32 ahit;			/* to restore ahit value */
-	bool is_auto_enabled;
-
-	struct ufshid_req hid_req;
-	bool lba_trigger_mode;
-	u32 max_lba_range_size;		/* 4K block size */
-	u8 max_lba_range_cnt;
-
-	u32 hid_size;
-	bool l2p_defrag_sup;
-	u8 l2p_defrag_threshold;
-
-	/* for sysfs */
-	struct kobject kobj;
-	struct mutex sysfs_lock;
-	struct ufshid_sysfs_entry *sysfs_entries;
-
-	/* for debug */
-	bool hid_debug;
-#if defined(CONFIG_UFSHID_POC)
-	bool block_suspend;
+	if (!strcmp(name, "execute") || !strcmp(name, "analyze")) {
+		ret = kstrtobool(buf, &enable);
+		if (ret)
+			return -EINVAL;
+		return enable ? ufshid_start(f, !strcmp(name, "analyze") ? 1 : 2) :
+			ufshid_stop(f, true);
+	}
+	if (!strcmp(name, "debug") || !strcmp(name, "block_suspend") ||
+	    !strcmp(name, "auto_hibern8_enable")) {
+		ret = kstrtobool(buf, &enable);
+		if (ret)
+			return -EINVAL;
+		if (!strcmp(name, "debug")) {
+			f->debug[UFSF_HID] = enable;
+		} else if (!strcmp(name, "block_suspend")) {
+			if (enable != f->block_suspend) {
+				if (enable) {
+					ret = ufsf_hold(f);
+					if (ret)
+						return ret;
+				} else {
+					ufsf_release(f);
+				}
+				f->block_suspend = enable;
+			}
+		} else {
+			if (!ufshcd_is_auto_hibern8_supported(f->hba))
+				return -EOPNOTSUPP;
+			ret = ufsf_rpm_get(f);
+			if (ret >= 0) {
+				f->auto_hibern8 = enable;
+				if (!f->pm_users)
+					ufshcd_auto_hibern8_update(f->hba,
+						enable ? f->saved_ahit : 0);
+				ufshcd_rpm_put(f->hba);
+			}
+			if (ret < 0)
+				return ret;
+		}
+		return 0;
+	}
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	if (!strcmp(name, "trigger_interval")) {
+		if (val < 100 || val > 10000)
+			return -EINVAL;
+		f->hid_delay = val;
+		return 0;
+	}
+	if (!strcmp(name, "hid_size")) {
+		ret = ufsf_query_attr(f, 0x37, true, &val);
+		if (!ret)
+			f->hid_size = val;
+		return ret;
+	}
+	if (!strcmp(name, "debug_op")) {
+		if (val > 2)
+			return -EINVAL;
+		return val ? ufshid_start(f, val) : ufshid_stop(f, true);
+	}
+	return -EINVAL;
+}
 #endif
-	struct completion resume_compl;
-};
-
-struct ufshid_sysfs_entry {
-	struct attribute attr;
-	ssize_t (*show)(struct ufshid_dev *hid, char *buf);
-	ssize_t (*store)(struct ufshid_dev *hid, const char *buf, size_t count);
-};
-
-struct ufshcd_lrb;
-
-int ufshid_get_state(struct ufsf_feature *ufsf);
-void ufshid_set_state(struct ufsf_feature *ufsf, int state);
-void ufshid_get_dev_info(struct ufsf_feature *ufsf, u8 *desc_buf);
-void ufshid_get_geo_info(struct ufsf_feature *ufsf, u8 *geo_buf);
-void ufshid_set_init_state(struct ufsf_feature *ufsf);
-void ufshid_init(struct ufsf_feature *ufsf);
-void ufshid_reset(struct ufsf_feature *ufsf);
-void ufshid_reset_host(struct ufsf_feature *ufsf);
-void ufshid_remove(struct ufsf_feature *ufsf);
-void ufshid_suspend(struct ufsf_feature *ufsf, bool is_system_pm);
-void ufshid_resume(struct ufsf_feature *ufsf, bool is_link_off);
-int ufshid_send_file_info(struct ufshid_dev *hid, int lun, unsigned char *buf,
-			  __u16 size, __u8 idn);
-#endif /* End of Header */
