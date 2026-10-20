@@ -5429,7 +5429,9 @@ static void ufs_qcom_write_msi_msg(struct msi_desc *desc, struct msi_msg *msg)
 {
 	struct device *dev = msi_desc_to_dev(desc);
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+	host->esi_msg = *msg;
 	ufshcd_mcq_config_esi(hba, msg);
 }
 
@@ -5458,8 +5460,10 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
 	struct msi_desc *failed_desc = NULL;
 	int nr_irqs, ret;
 
-	if (host->esi_enabled)
-		return 0;
+	if (host->esi_enabled) {
+		ufshcd_mcq_config_esi(hba, &host->esi_msg);
+		goto enable;
+	}
 
 	/*
 	 * 1. We only handle CQs as of now.
@@ -5497,22 +5501,22 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
 		}
 		msi_unlock_descs(hba->dev);
 		platform_device_msi_free_irqs_all(hba->dev);
-	} else {
-		if (host->hw_ver.major == 6)
-			ufshcd_rmwl(hba, ESI_VEC_MASK,
-				    FIELD_PREP(ESI_VEC_MASK, MAX_ESI_VEC - 1),
-				      REG_UFS_CFG3);
-		ufshcd_mcq_enable_esi(hba);
+		return ret;
 	}
 
-	if (!ret) {
-		ufs_qcom_set_esi_affinity_hint(hba);
-		cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
-					"ufs_qcom:online", ufs_qcom_cpu_online, NULL);
-		host->esi_enabled = true;
-	}
+	ufs_qcom_set_esi_affinity_hint(hba);
+	cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+				"ufs_qcom:online", ufs_qcom_cpu_online, NULL);
+	host->esi_enabled = true;
 
-	return ret;
+enable:
+	if (host->hw_ver.major == 6)
+		ufshcd_rmwl(hba, ESI_VEC_MASK,
+			    FIELD_PREP(ESI_VEC_MASK, MAX_ESI_VEC - 1),
+			      REG_UFS_CFG3);
+	ufshcd_mcq_enable_esi(hba);
+
+	return 0;
 }
 
 static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
