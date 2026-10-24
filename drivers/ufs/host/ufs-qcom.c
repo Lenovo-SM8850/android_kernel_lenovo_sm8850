@@ -5497,7 +5497,7 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
 		msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
 			if (desc == failed_desc)
 				break;
-			devm_free_irq(hba->dev, desc->irq, hba);
+			devm_free_irq(hba->dev, desc->irq, desc);
 		}
 		msi_unlock_descs(hba->dev);
 		platform_device_msi_free_irqs_all(hba->dev);
