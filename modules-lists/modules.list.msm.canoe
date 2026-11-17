@@ -29,7 +29,6 @@ gcc-canoe.ko
 tcsrcc-chora.ko
 gcc-chora.ko
 gcc-sm4450.ko
-dispcc-sm4450.ko
 qcom-cpufreq-hw.ko
 gdsc-regulator.ko
 gpucc-canoe.ko
@@ -71,10 +70,8 @@ qcom_logbuf_vendor_hooks.ko
 qcom_logbuf_boot_log.ko
 pinctrl-msm.ko
 pinctrl-alor.ko
-pinctrl-bourtzi.ko
 pinctrl-canoe.ko
 pinctrl-chora.ko
-pinctrl-ravelin.ko
 qcom_tsens.ko
 qcom-ipcc.ko
 qcom-reboot-reason.ko
@@ -87,7 +84,6 @@ qnoc-qos.ko
 qnoc-canoe.ko
 qnoc-chora.ko
 qnoc-alor.ko
-qnoc-ravelin.ko
 qcom_iommu_debug.ko
 qcom_ipc_logging.ko
 iommu-logger.ko
@@ -108,7 +104,6 @@ ufs-qcom.ko
 phy-qcom-ufs-qrbtc-sdm845.ko
 phy-qcom-ufs.ko
 phy-qcom-ufs-qmp-v4-canoe.ko
-phy-qcom-ufs-qmp-v4-waipio.ko
 phy-qcom-ufs-qmp-v4-crow.ko
 sg.ko
 gh_arm_drv.ko
