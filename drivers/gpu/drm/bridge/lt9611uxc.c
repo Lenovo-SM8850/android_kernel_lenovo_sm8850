@@ -1789,10 +1789,10 @@ static int lt9611uxc_probe(struct i2c_client *client)
 
 	pr_err("@lt9611 %s...\n", __func__);
 
-	pdata = devm_kzalloc(&client->dev,
-		sizeof(struct lt9611uxc), GFP_KERNEL);
-	if (!pdata)
-		return -ENOMEM;
+	pdata = devm_drm_bridge_alloc(&client->dev, struct lt9611uxc, bridge,
+				      &lt9611uxc_bridge_funcs);
+	if (IS_ERR(pdata))
+		return PTR_ERR(pdata);
 
 	ret = lt9611uxc_parse_dt(&client->dev, pdata);
 	if (ret) {
@@ -1861,7 +1861,6 @@ static int lt9611uxc_probe(struct i2c_client *client)
 	pdata->bridge.of_node = client->dev.of_node;
 #endif
 
-	pdata->bridge.funcs = &lt9611uxc_bridge_funcs;
 	drm_bridge_add(&pdata->bridge);
 
 	pdata->wq = create_singlethread_workqueue("lt9611uxc_wk");
