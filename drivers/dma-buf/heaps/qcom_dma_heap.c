@@ -9,6 +9,9 @@
 #include <linux/platform_device.h>
 #include <linux/err.h>
 #include <linux/of.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 
 #include <linux/qcom_dma_heap.h>
 #include <linux/qcom_tvm_heap.h>
@@ -27,6 +30,90 @@
  */
 #define FOPS_INIT_VAL ERR_PTR(-EINVAL)
 static const struct file_operations *dma_buf_cached_fops;
+
+/*
+ * The dma-heap core no longer carries a pool size op, so the heaps that own a
+ * page pool report it through this registry. Heaps stay registered for the
+ * lifetime of the kernel.
+ */
+struct qcom_heap_stats {
+	struct list_head list;
+	struct dma_heap *heap;
+	long (*get_pool_size)(struct dma_heap *heap);
+};
+
+static LIST_HEAD(heap_stats_list);
+static DEFINE_MUTEX(heap_stats_lock);
+static struct kobject *dma_heap_kobject;
+
+struct dma_heap *qcom_dma_heap_add(const struct dma_heap_export_info *exp_info,
+				   long (*get_pool_size)(struct dma_heap *heap))
+{
+	struct qcom_heap_stats *stats = NULL;
+	struct dma_heap *heap;
+
+	if (get_pool_size) {
+		stats = kzalloc(sizeof(*stats), GFP_KERNEL);
+		if (!stats)
+			return ERR_PTR(-ENOMEM);
+	}
+
+	heap = dma_heap_add(exp_info);
+	if (IS_ERR(heap)) {
+		kfree(stats);
+		return heap;
+	}
+
+	if (stats) {
+		stats->heap = heap;
+		stats->get_pool_size = get_pool_size;
+		mutex_lock(&heap_stats_lock);
+		list_add_tail(&stats->list, &heap_stats_list);
+		mutex_unlock(&heap_stats_lock);
+	}
+
+	return heap;
+}
+
+static u64 qcom_heap_pool_size_kb(void)
+{
+	struct qcom_heap_stats *stats;
+	u64 total = 0;
+
+	lockdep_assert_held(&heap_stats_lock);
+	list_for_each_entry(stats, &heap_stats_list, list)
+		total += stats->get_pool_size(stats->heap);
+
+	return total / 1024;
+}
+
+long dma_heap_try_get_pool_size_kb(void)
+{
+	long total;
+
+	if (!mutex_trylock(&heap_stats_lock))
+		return -1;
+
+	total = qcom_heap_pool_size_kb();
+	mutex_unlock(&heap_stats_lock);
+
+	return total;
+}
+EXPORT_SYMBOL_GPL(dma_heap_try_get_pool_size_kb);
+
+static ssize_t total_pools_kb_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	u64 total;
+
+	mutex_lock(&heap_stats_lock);
+	total = qcom_heap_pool_size_kb();
+	mutex_unlock(&heap_stats_lock);
+
+	return sysfs_emit(buf, "%llu\n", total);
+}
+
+static struct kobj_attribute total_pools_kb_attr = __ATTR_RO(total_pools_kb);
 
 static int qcom_dma_heap_probe(struct platform_device *pdev)
 {
@@ -166,7 +253,27 @@ static struct platform_driver qcom_dma_heap_driver = {
 
 static int __init init_heap_driver(void)
 {
-	return platform_driver_register(&qcom_dma_heap_driver);
+	int ret;
+
+	dma_heap_kobject = kobject_create_and_add("dma_heap", kernel_kobj);
+	if (!dma_heap_kobject)
+		return -ENOMEM;
+
+	ret = sysfs_create_file(dma_heap_kobject, &total_pools_kb_attr.attr);
+	if (ret)
+		goto put_kobject;
+
+	ret = platform_driver_register(&qcom_dma_heap_driver);
+	if (ret)
+		goto remove_file;
+
+	return 0;
+
+remove_file:
+	sysfs_remove_file(dma_heap_kobject, &total_pools_kb_attr.attr);
+put_kobject:
+	kobject_put(dma_heap_kobject);
+	return ret;
 }
 module_init(init_heap_driver);
 
