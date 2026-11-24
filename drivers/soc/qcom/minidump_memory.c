@@ -1168,6 +1168,7 @@ static void md_dma_buf_info(char *m, size_t dump_size)
 {
 	int ret;
 	struct dma_buf_priv dma_buf_priv;
+	struct dma_buf *dmabuf;
 	struct priv_buf buf;
 
 	/* Bail if we're not in task context or in an atomic context */
@@ -1187,9 +1188,15 @@ static void md_dma_buf_info(char *m, size_t dump_size)
 			"size", "flags", "mode", "count", "ino");
 	buf.offset = ret;
 
-	ret = get_dmabuf_debugfs_data(dump_bufinfo, (void *)&dma_buf_priv);
-	if (ret)
-		pr_err("Error occurred during dmabuf debugfs data collection!\n");
+	for (dmabuf = dma_buf_iter_begin(); dmabuf;
+	     dmabuf = dma_buf_iter_next(dmabuf)) {
+		ret = dump_bufinfo(dmabuf, (void *)&dma_buf_priv);
+		if (ret) {
+			dma_buf_put(dmabuf);
+			pr_err("Error occurred during dmabuf debugfs data collection!\n");
+			break;
+		}
+	}
 
 	scnprintf(buf.buf + buf.offset, buf.size - buf.offset,
 			"\nTotal %d objects, %zu bytes\n",
