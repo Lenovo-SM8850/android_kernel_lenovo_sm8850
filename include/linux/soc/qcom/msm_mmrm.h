@@ -273,6 +273,13 @@ int mmrm_client_set_value_in_range(struct mmrm_client *client,
 int mmrm_client_get_value(struct mmrm_client *client,
 	struct mmrm_client_res_value *val);
 
+/**
+ * mmrm_client_get_clk_count - get the number of clock clients known to mmrm
+ *
+ * Returns the clock client count
+ */
+int mmrm_client_get_clk_count(void);
+
 #else
 static inline bool mmrm_client_check_scaling_supported(
 	enum mmrm_client_type client_type, u32 client_domain)
