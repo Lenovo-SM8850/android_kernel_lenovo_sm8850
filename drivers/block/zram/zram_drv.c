@@ -34,9 +34,15 @@
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
+#include <linux/kthread.h>
+#include <linux/list.h>
+#include <linux/mempool.h>
+#include <linux/sched/mm.h>
+#include <uapi/linux/sched/types.h>
 
 #include "zram_drv.h"
 #include "zram_ioctl.h"
+#include "../../soc/qcom/qpace/qpace.h"
 
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
@@ -49,6 +55,14 @@ static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
+/*
+ * Support (1<<14)*4k=64MB of compression requests at the same time.
+ * The mempool does not consume its member if they can get obtained directly.
+ */
+static unsigned int qpace_pool_size = (1 << 14);
+
+static mempool_t zmeta_pool;
+static mempool_t qpace_acct_pool;
 /*
  * Pages that compress to sizes equals or greater than this are stored
  * uncompressed in memory.
@@ -2392,7 +2406,26 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 	zstrm = zcomp_stream_get(zram->comps[prio]);
 	src = zs_obj_read_begin(zram->mem_pool, handle, zstrm->local_copy);
 	dst = kmap_local_page(page);
-	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
+	if (zram->qpace) {
+		/*
+		 * QPaCE reads physical addresses: src is either the linear
+		 * map of the zspage or the kmalloc'ed ->local_copy buffer.
+		 */
+		pr_debug("%d: About to urgent-decomp: src: %p, dest: %p, size: %x!\n",
+			 current->pid, src, dst, size);
+
+		ret = qpace_urgent_decompress(virt_to_phys(src),
+					      virt_to_phys(dst),
+					      size);
+
+		if (ret > 0) {
+			pr_debug("Decompressed: src: %p, dest: %p, size: %x!\n",
+				 src, dst, size);
+			ret = 0;
+		}
+	} else {
+		ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
+	}
 	kunmap_local(dst);
 	zs_obj_read_end(zram->mem_pool, handle, src);
 	zcomp_stream_put(zstrm);
@@ -2616,6 +2649,580 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	return ret;
 }
 
+/*
+ * Per-bio accounting, from its own pool: it lives until the last request of
+ * the bio completes, so it must not hold an element of zmeta_pool.
+ */
+struct qpace_bio_acct {
+	struct bio *bio;
+	atomic_t pending;
+	unsigned long start_time;
+};
+
+struct qpace_request_meta {
+	struct zram *zram;
+	struct bio *bio;
+	struct page *page;
+	u32 bdev_page_index;
+	unsigned long handle;
+	struct list_head list_node;
+	struct qpace_bio_acct *acct;
+};
+
+struct qpace_request {
+	struct qpace_request_meta *zmeta;
+	/* For compression ring, holds temporary buffers */
+	struct page *out_page;
+};
+
+struct qpace_request_queue {
+	struct qpace_request *request_arr;
+	int arr_offset;
+};
+
+typedef int (*qpace_queue_op)(int tr_num, struct page *bio_page,
+			      struct page *tmp_output_page);
+
+struct qpace_control {
+	int queue_size;
+	bool queue_non_empty;
+	enum ring_vals ring;
+	qpace_queue_op qpace_queue_op;
+	int (*request_submit)(struct qpace_request_meta *zmeta);
+	struct mutex queue_lock;
+	struct list_head queue_overflow_list;
+	struct mutex queue_overflow_list_lock;
+	int overflow_list_count;
+	struct qpace_request_queue *output_queue;
+	struct completion work_available;
+	spinlock_t work_available_lock;
+	struct timer_list work_available_timer;
+};
+
+/* Compression and copy control */
+static struct qpace_request comp_out_arr[DESCRIPTORS_PER_RING];
+static struct qpace_request_queue comp_out_queue = {
+	.request_arr = comp_out_arr,
+};
+
+static DECLARE_WAIT_QUEUE_HEAD(qpace_compress_wait);
+
+static struct task_struct *comp_thread;
+static void signal_comp_work_available(struct timer_list *unused);
+static int comp_request_submit(struct qpace_request_meta *zmeta);
+static int qpace_queue_compress_wrapper(int tr_num, struct page *bio_page,
+					struct page *tmp_output_page);
+
+struct qpace_control comp_control = {
+	.queue_size = 0,
+	.queue_non_empty = false,
+	.ring = COMPRESS_RING,
+	.qpace_queue_op = qpace_queue_compress_wrapper,
+	.request_submit = comp_request_submit,
+	.queue_lock = __MUTEX_INITIALIZER(comp_control.queue_lock),
+	.queue_overflow_list = LIST_HEAD_INIT(comp_control.queue_overflow_list),
+	.queue_overflow_list_lock = __MUTEX_INITIALIZER(comp_control.queue_overflow_list_lock),
+	.overflow_list_count = 0,
+	.output_queue = &comp_out_queue,
+	.work_available = COMPLETION_INITIALIZER(comp_control.work_available),
+	.work_available_lock = __SPIN_LOCK_UNLOCKED(comp_control.work_available_lock),
+	.work_available_timer = __TIMER_INITIALIZER(signal_comp_work_available, 0),
+};
+
+static long qpace_congestion_wait(unsigned long timeout)
+{
+	long ret;
+	DEFINE_WAIT(wait);
+	wait_queue_head_t *qwh = &qpace_compress_wait;
+
+	/* to ensure precise control of wakeup count */
+	prepare_to_wait_exclusive(qwh, &wait, TASK_UNINTERRUPTIBLE);
+	ret = io_schedule_timeout(timeout);
+	finish_wait(qwh, &wait);
+
+	return ret;
+}
+
+/* after enqueue_from_overflow_list, we get hw slot */
+static void clear_qpace_congested(int overflow_consumed)
+{
+	/*
+	 * avoid wake_up*() when no waiters, safe because missing wakeup
+	 * one time is fine.
+	 */
+	if (waitqueue_active(&qpace_compress_wait))
+		wake_up_nr(&qpace_compress_wait, overflow_consumed);
+}
+
+/*
+ * Drop one reference of the bio's pending count, the submitter holds one
+ * and every request another. The last drop ends the accounting and frees
+ * @acct, nothing of it is used after that.
+ */
+static void qpace_bio_put(struct qpace_bio_acct *acct)
+{
+	struct bio *bio = acct->bio;
+
+	if (atomic_dec_and_test(&acct->pending)) {
+		bio_end_io_acct(bio, acct->start_time);
+		mempool_free(acct, &qpace_acct_pool);
+	}
+
+	bio_endio(bio);
+}
+
+/* Completes the request and frees @zmeta */
+static inline void do_end_bio(struct qpace_request_meta *zmeta)
+{
+	struct zram *zram = zmeta->zram;
+	struct bio *bio = zmeta->bio;
+	struct qpace_bio_acct *acct = zmeta->acct;
+
+	if (bio->bi_status == BLK_STS_IOERR)
+		atomic64_inc(&zram->stats.failed_writes);
+
+	mempool_free(zmeta, &zmeta_pool);
+	qpace_bio_put(acct);
+}
+
+static int zram_write_finish(struct qpace_request_meta *zmeta,
+			     unsigned int comp_len,
+			     unsigned long element,
+			     enum zram_pageflags flags)
+{
+	struct zram *zram = zmeta->zram;
+
+	unsigned long handle = zmeta->handle;
+	u32 index = zmeta->bdev_page_index;
+
+	/*
+	 * Free memory associated with this sector
+	 * before overwriting unused sectors.
+	 */
+	slot_lock(zram, index);
+	slot_free(zram, index);
+
+	if (comp_len == PAGE_SIZE) {
+		set_slot_flag(zram, index, ZRAM_HUGE);
+		atomic64_inc(&zram->stats.huge_pages);
+		atomic64_inc(&zram->stats.huge_pages_since);
+	}
+
+	if (flags) {
+		set_slot_flag(zram, index, flags);
+		set_slot_handle(zram, index, element);
+	}  else {
+		set_slot_handle(zram, index, handle);
+		set_slot_size(zram, index, comp_len);
+	}
+
+	mark_slot_accessed(zram, index);
+	slot_unlock(zram, index);
+
+	/* Update stats */
+	atomic64_inc(&zram->stats.pages_stored);
+
+	do_end_bio(zmeta);
+
+	return 0;
+}
+
+static void zram_qpace_req_err_handler(struct qpace_request_meta *zmeta)
+{
+	zmeta->bio->bi_status = BLK_STS_IOERR;
+	do_end_bio(zmeta);
+}
+
+static inline void zram_ring_increment(struct qpace_request_queue *queue)
+{
+	if (queue->arr_offset == DESCRIPTORS_PER_RING - 1)
+		queue->arr_offset = 0;
+	else
+		queue->arr_offset++;
+}
+
+static inline void _signal_work_available(struct qpace_control *qpace_ctl)
+{
+	timer_delete(&qpace_ctl->work_available_timer);
+	if (READ_ONCE(qpace_ctl->queue_non_empty)) {
+		WRITE_ONCE(qpace_ctl->queue_non_empty, false);
+		complete(&qpace_ctl->work_available);
+	}
+}
+
+static inline void signal_work_available(struct qpace_control *qpace_ctl)
+{
+	spin_lock_irq(&qpace_ctl->work_available_lock);
+	_signal_work_available(qpace_ctl);
+	spin_unlock_irq(&qpace_ctl->work_available_lock);
+}
+
+static void signal_comp_work_available(struct timer_list *unused)
+{
+	signal_work_available(&comp_control);
+}
+
+static inline int _zram_req_queue(struct qpace_control *qpace_ctl,
+	struct qpace_request_meta *zmeta)
+{
+	int pos;
+	int arr_offset = qpace_ctl->output_queue->arr_offset;
+	struct page *tmp_output_page;
+
+	lockdep_assert_held(&qpace_ctl->queue_lock);
+
+	if (qpace_ctl->queue_size == DESCRIPTORS_PER_RING - 1)
+		return -ENOMEM;
+
+	tmp_output_page = qpace_ctl->output_queue->request_arr[arr_offset].out_page;
+
+	pos = qpace_ctl->qpace_queue_op(qpace_ctl->ring, zmeta->page, tmp_output_page);
+	/* if get_ring failed because of suspend */
+	if (pos < 0)
+		return pos;
+	qpace_ctl->output_queue->request_arr[pos].zmeta = zmeta;
+
+	qpace_ctl->queue_size++;
+	zram_ring_increment(qpace_ctl->output_queue);
+
+	/*
+	 * Trigger compression immediately if the queue is full, queue
+	 * delayed work otherwise. Kick compressor wait-queue if not kicked
+	 * already.
+	 */
+	spin_lock_irq(&qpace_ctl->work_available_lock);
+	if (qpace_ctl->queue_size == DESCRIPTORS_PER_RING - 1) {
+		/*
+		 * This case occurs when the timer has just been triggered,
+		 * and queue_non_empty hasn’t yet been set to true by any other
+		 * queue operation.
+		 * Ensure that queue_non_empty is set to true so that complete()
+		 * will be invoked.
+		 */
+		WRITE_ONCE(qpace_ctl->queue_non_empty, true);
+		_signal_work_available(qpace_ctl);
+	} else if (!READ_ONCE(qpace_ctl->queue_non_empty)) {
+		WRITE_ONCE(qpace_ctl->queue_non_empty, true);
+		mod_timer(&qpace_ctl->work_available_timer,
+			jiffies + 1);
+	}
+	spin_unlock_irq(&qpace_ctl->work_available_lock);
+
+	return 0;
+}
+
+static int _zram_req_queue_overflow_list_insert(struct qpace_control *qpace_ctl,
+						struct qpace_request_meta *zmeta)
+{
+	lockdep_assert_held(&qpace_ctl->queue_overflow_list_lock);
+	list_add(&zmeta->list_node, &qpace_ctl->queue_overflow_list);
+	qpace_ctl->overflow_list_count++;
+
+	return 0;
+}
+
+static int qpace_queue_compress_wrapper(int tr_num, struct page *bio_page,
+					struct page *tmp_output_page)
+{
+	return qpace_queue_compress(tr_num, page_to_phys(bio_page),
+				    page_to_phys(tmp_output_page));
+}
+
+static int comp_request_submit(struct qpace_request_meta *zmeta)
+{
+	int queue_ret;
+
+	pr_debug("%s: queueing page\n", __func__);
+
+	mutex_lock(&comp_control.queue_lock);
+	queue_ret = _zram_req_queue(&comp_control, zmeta);
+
+	/*
+	 * suspend errors are not placed on overflow_list
+	 * which will be handled by upper layer function
+	 */
+	if (queue_ret == -ENOMEM) {
+		mutex_lock(&comp_control.queue_overflow_list_lock);
+		queue_ret = _zram_req_queue_overflow_list_insert(&comp_control, zmeta);
+		mutex_unlock(&comp_control.queue_overflow_list_lock);
+	}
+	mutex_unlock(&comp_control.queue_lock);
+
+	return queue_ret;
+}
+
+static void zram_abandon_requests(struct qpace_control *qpace_ctl)
+{
+	/* Brownout detected, drop older half of the overflow list */
+	struct qpace_request_meta *zmeta, *tmp;
+	int i = 0, num_to_drop;
+
+	mutex_lock(&qpace_ctl->queue_overflow_list_lock);
+	num_to_drop = qpace_ctl->overflow_list_count / 2;
+	/* New requests are added at the head, the oldest are at the tail */
+	list_for_each_entry_safe_reverse(zmeta, tmp,
+					 &qpace_ctl->queue_overflow_list,
+					 list_node) {
+		if (i++ >= num_to_drop)
+			break;
+		list_del(&zmeta->list_node);
+		qpace_ctl->overflow_list_count--;
+		zram_qpace_req_err_handler(zmeta);
+	}
+	mutex_unlock(&qpace_ctl->queue_overflow_list_lock);
+}
+
+static int enqueue_from_overflow_list(struct qpace_control *qpace_ctl)
+{
+	lockdep_assert_held(&qpace_ctl->queue_lock);
+	int consumed = 0;
+	/*
+	 * Check overflow list. Grab its contents and queue it up, oldest
+	 * submissions are at the tail of the list.
+	 */
+	mutex_lock(&qpace_ctl->queue_overflow_list_lock);
+
+	if (!list_empty(&qpace_ctl->queue_overflow_list)) {
+		struct qpace_request_meta *zmeta, *tmp;
+
+		list_for_each_entry_safe_reverse(zmeta, tmp,
+			&qpace_ctl->queue_overflow_list,
+						 list_node) {
+			if (qpace_ctl->queue_size == DESCRIPTORS_PER_RING - 1)
+				break;
+
+			list_del(&zmeta->list_node);
+			qpace_ctl->overflow_list_count--;
+			/* wait lock hold, no need to check return value */
+			_zram_req_queue(qpace_ctl, zmeta);
+			consumed++;
+		}
+	}
+	mutex_unlock(&qpace_ctl->queue_overflow_list_lock);
+
+	return consumed;
+}
+
+static void zram_compress_success_handler(struct qpace_event_descriptor *ed, int ed_index)
+{
+	unsigned long handle;
+	unsigned int comp_len = 0;
+	phys_addr_t comp_source;
+	struct qpace_request_meta *zmeta = comp_out_queue.request_arr[ed_index].zmeta;
+
+	unsigned long alloced_pages;
+	unsigned int no_reclaim;
+
+	pr_debug("comp-success-handler, index: %d\n", ed_index);
+
+	/* TODO: dump all QPACE_COMP_CORE_* registers */
+	if (qpace_check_compress_err(ed)) {
+		pr_err("Compression failed! err=%d, index=%d\n",
+		       ed->completion_code, ed_index);
+		zram_qpace_req_err_handler(zmeta);
+		return;
+	}
+
+	if (zmeta->bio->bi_status == BLK_STS_IOERR) {
+		pr_debug("comp-success-handler, index: %d, bio failed\n", ed_index);
+
+		zram_qpace_req_err_handler(zmeta);
+		return;
+	}
+
+	if (ed->replication_found) {
+		unsigned long rep_word = ed->rep_word;
+		atomic64_inc(&zmeta->zram->stats.same_pages);
+		zram_write_finish(zmeta, comp_len, (rep_word << 32) | rep_word, ZRAM_SAME);
+		return;
+	}
+
+	comp_len = ed->size;
+
+	if (comp_len >= huge_class_size) {
+		comp_len = PAGE_SIZE;
+		comp_source = page_to_phys(zmeta->page);
+	} else {
+		comp_source = ed->out_addr;
+	}
+
+	no_reclaim = memalloc_noreclaim_save();
+	handle = zs_malloc(zmeta->zram->mem_pool, comp_len,
+			   GFP_NOIO |
+			   __GFP_HIGHMEM |
+			   __GFP_MOVABLE, page_to_nid(zmeta->page));
+	memalloc_noreclaim_restore(no_reclaim);
+	if (IS_ERR_VALUE(handle)) {
+		zram_abandon_requests(&comp_control);
+		zram_qpace_req_err_handler(zmeta);
+		return;
+	}
+
+	zmeta->handle = handle;
+
+	alloced_pages = zs_get_total_pages(zmeta->zram->mem_pool);
+	update_used_max(zmeta->zram, alloced_pages);
+
+	if (zmeta->zram->limit_pages && alloced_pages > zmeta->zram->limit_pages) {
+		zs_free(zmeta->zram->mem_pool, handle);
+		pr_err("Surpassed ZRAM limit of %lu pages, bailing!\n",
+		       zmeta->zram->limit_pages);
+
+		zram_qpace_req_err_handler(zmeta);
+		return;
+	}
+
+	/* zs_obj_write() also handles objects that straddle two pages. */
+	zs_obj_write(zmeta->zram->mem_pool, handle, phys_to_virt(comp_source),
+		     comp_len);
+	atomic64_add(comp_len, &zmeta->zram->stats.compr_data_size);
+	zram_write_finish(zmeta, comp_len, 0, 0);
+}
+
+static int zram_qpace_comp(void *unused)
+{
+	int n_entries_consumed = 0;
+	size_t triggered_compress;
+	int overflow_consumed;
+
+	struct sched_attr attr = {
+		.sched_policy = SCHED_NORMAL,
+		.sched_nice = -10,
+	};
+
+	WARN_ON_ONCE(sched_setattr_nocheck(current, &attr) != 0);
+
+	while (!kthread_should_stop()) {
+		pr_debug("waiting for comp work\n");
+		wait_for_completion(&comp_control.work_available);
+		get_qpace();
+		pr_debug("kthread: about to kick off compression\n");
+
+		/*
+		 * Triggering a ring is not atomic, and must be syncrhonized with
+		 * adding items to a ring.
+		 */
+		mutex_lock(&comp_control.queue_lock);
+		triggered_compress = qpace_trigger_tr(COMPRESS_RING);
+		mutex_unlock(&comp_control.queue_lock);
+
+		if (!triggered_compress) {
+			pr_debug("Nothing to compress!\n");
+			goto wait_for_comp_request;
+		}
+
+		qpace_wait_for_tr_consumption(COMPRESS_RING, triggered_compress, false);
+
+		pr_debug("compression done\n");
+
+		/*
+		 * For now, use the same handler for errors to cover compression failures,
+		 * which is not a failure case for ZRAM.
+		 */
+		n_entries_consumed = qpace_consume_er(COMPRESS_RING,
+							zram_compress_success_handler,
+							zram_compress_success_handler, true);
+
+		/*
+		* Protects comp_control.queue_size and the compression queue itself, if
+		* we end up placing items into the queue from the overflow list.
+		* Grabbing this lock also prevents starvation for the requests coming
+		* from the overflow list, by preventing new submissions going to the
+		* now-empty compression queue until we fully empty the overflow list.
+		*
+		* As get_qpace() called, it is holding wakelock.
+		*/
+		mutex_lock(&comp_control.queue_lock);
+		comp_control.queue_size -= n_entries_consumed;
+		overflow_consumed = enqueue_from_overflow_list(&comp_control);
+		mutex_unlock(&comp_control.queue_lock);
+
+		/* get sw slots in overflow_list now, wake up */
+		if (overflow_consumed)
+			clear_qpace_congested(overflow_consumed);
+
+wait_for_comp_request:
+		put_qpace();
+	}
+
+	return 0;
+}
+
+static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
+				 struct qpace_control *qpace_control)
+{
+	struct bvec_iter iter = bio->bi_iter;
+	struct qpace_request_meta *zmeta;
+	struct qpace_bio_acct *acct;
+	int ret = 0;
+
+	/* Same waiting as for the requests below */
+	while (!(acct = mempool_alloc(&qpace_acct_pool, GFP_NOWAIT))) {
+		qpace_congestion_wait(HZ/10);
+	}
+
+	acct->bio = bio;
+	/* One reference for the submitter, put below */
+	atomic_set(&acct->pending, 1);
+	acct->start_time = bio_start_io_acct(bio);
+
+	do {
+		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
+		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
+				SECTOR_SHIFT;
+		struct bio_vec bv = bio_iter_iovec(bio, iter);
+
+		/*
+		 * GFP_NOWAIT disallows use of the mempool waitqueue.
+		 * We have implemented exclusive waitqueue to precisely control
+		 * the number of tasks which need to be waken up.
+		 * mempool_alloc() also sets __GFP_NOMEMALLOC, so it will not
+		 * deplete low memory reserves if called from direct reclaim.
+		 */
+		while (!(zmeta =
+			    mempool_alloc(&zmeta_pool, GFP_NOWAIT))) {
+			qpace_congestion_wait(HZ/10);
+		}
+
+		zmeta->zram = zram;
+		zmeta->bio = bio;
+
+		zmeta->handle = -ENOMEM;
+
+		/*
+		 * zmeta stands for every page request! which has 1 max refcount now.
+		 * Use bio->__bi_remaining for bio refcount instead.
+		 */
+		bio_inc_remaining(bio);
+
+		atomic_inc(&acct->pending);
+		zmeta->acct = acct;
+
+		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
+		if (bv.bv_len != PAGE_SIZE) {
+			pr_err("%s: Offset leads to non-page-sized request\n", __func__);
+			zram_qpace_req_err_handler(zmeta);
+			ret = -EINVAL;
+			break;
+		}
+
+		zmeta->page = bv.bv_page;
+		zmeta->bdev_page_index = index;
+
+		ret = qpace_control->request_submit(zmeta);
+		if (ret) {
+			zram_qpace_req_err_handler(zmeta);
+			break;
+		}
+
+		bio_advance_iter_single(bio, &iter, bv.bv_len);
+	} while (iter.bi_size);
+
+	/* release original bio refcount */
+	qpace_bio_put(acct);
+
+	return ret;
+}
 /*
  * This is a partial IO. Read the full page before writing the changes.
  */
@@ -3105,6 +3712,12 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
 	bio_endio(bio);
 }
 
+#if IS_ENABLED(CONFIG_QTI_PAGE_COMPRESSION_ENGINE)
+#define QPACE_READY() static_branch_likely(&qpace_drv_probed)
+#else
+#define QPACE_READY()    (false)
+#endif
+
 /*
  * Handler function for all zram I/O requests.
  */
@@ -3117,7 +3730,16 @@ static void zram_submit_bio(struct bio *bio)
 		zram_bio_read(zram, bio);
 		break;
 	case REQ_OP_WRITE:
-		zram_bio_write(zram, bio);
+		/* qpace_drv should in theory probed earlier than zram */
+		if (zram->qpace && QPACE_READY()) {
+			qpace_zram_submit_bio(zram, bio, &comp_control);
+		} else if (zram->qpace) {
+			WARN_ON_ONCE(1);
+			bio->bi_status = BLK_STS_IOERR;
+			bio_endio(bio);
+		} else {
+			zram_bio_write(zram, bio);
+		}
 		break;
 	case REQ_OP_DISCARD:
 	case REQ_OP_WRITE_ZEROES:
@@ -3369,6 +3991,53 @@ static struct attribute *zram_disk_attrs[] = {
 
 ATTRIBUTE_GROUPS(zram_disk);
 
+static void zram_delete_compress_queue(int page_index)
+{
+	for (; page_index >= 0; page_index--) {
+		__free_page(comp_out_queue.request_arr[page_index].out_page);
+		comp_out_queue.request_arr[page_index].out_page = NULL;
+	}
+}
+
+static int zram_init_compress_queue(void)
+{
+	struct page *page_ptr;
+	int page_index;
+
+	for (page_index = 0; page_index < DESCRIPTORS_PER_RING; page_index++) {
+		page_ptr = alloc_page(GFP_KERNEL);
+		if (!page_ptr) {
+			pr_err("qpace mem alloc failed\n");
+			goto free_pages;
+		}
+
+		comp_out_queue.request_arr[page_index].out_page = page_ptr;
+	}
+
+	return 0;
+
+free_pages:
+	/* page_index - 1 holds the last allocated page */
+	zram_delete_compress_queue(page_index - 1);
+
+	return -ENOMEM;
+}
+
+/* Check comp_thread for NULL before use */
+static void kill_comp_thread(void)
+{
+	complete_all(&comp_control.work_available);
+	kthread_stop(comp_thread);
+	comp_thread = NULL;
+	/*
+	 * No new requests arrive anymore. Wait for a running timer callback
+	 * and drop a pending one. The thread can be started again, so the
+	 * timer is not shut down.
+	 */
+	timer_delete_sync(&comp_control.work_available_timer);
+	WRITE_ONCE(comp_control.queue_non_empty, false);
+}
+
 /*
  * Allocate and initialize new zram device. the function returns
  * '>= 0' device_id upon success, and negative value otherwise.
@@ -3402,13 +4071,74 @@ static int zram_add(void)
 	struct zram *zram;
 	int ret, device_id;
 
+	static bool use_qpace = true;
+
 	zram = kzalloc(sizeof(struct zram), GFP_KERNEL);
 	if (!zram)
 		return -ENOMEM;
 
+	/*
+	 * Override the first ZRAM device to use QPaCE, let other block devices
+	 * use chosen algorithm.
+	 */
+#if !IS_ENABLED(CONFIG_QTI_PAGE_COMPRESSION_ENGINE)
+	use_qpace = false;
+#else
+	if (!is_qpace_dev_available())
+		use_qpace = false;
+#endif
+	if (use_qpace) {
+		zram->qpace = true;
+		lim.features &= ~BLK_FEAT_SYNCHRONOUS;
+		/*
+		 * only for qpace.. to use the mempool to ensure memory
+		 * allocation success.
+		 * align the pool size with qpace_pool_size.
+		 */
+		if (mempool_init_kmalloc_pool(&zmeta_pool, qpace_pool_size,
+			sizeof(struct qpace_request_meta))) {
+			pr_err("zmeta mempool create failed\n");
+			ret = -ENOMEM;
+			goto out_free_dev;
+		}
+		if (mempool_init_kmalloc_pool(&qpace_acct_pool, qpace_pool_size,
+			sizeof(struct qpace_bio_acct))) {
+			pr_err("qpace bio accounting mempool create failed\n");
+			ret = -ENOMEM;
+			goto out_zmeta_pool_exit;
+		}
+		/*
+		 * qpace case is asynchronous, need to allocate bio. Increase
+		 * bio pool to qpace_pool_size to mitigate bio allocation
+		 * delay/pending.
+		 */
+		if (mempool_resize(&fs_bio_set.bio_pool, qpace_pool_size))
+			pr_warn("Failed to resize fs_bio_set pool, continuing with default size\n");
+
+		ret = zram_init_compress_queue();
+		if (ret) {
+			ret = -ENOMEM;
+			goto out_mempool_exit;
+		}
+		/*
+		 * only allowed to enter once, unlikely to fail and if it fails
+		 * qpace functionality will be broken.
+		 */
+		/* kill_comp_thread() completed it for good; start counting again */
+		reinit_completion(&comp_control.work_available);
+		comp_thread = kthread_run(zram_qpace_comp, NULL, "zram_comp");
+		if (IS_ERR(comp_thread)) {
+			pr_warn("Failed to run zram_qpace_comp\n");
+			ret = PTR_ERR(comp_thread);
+			goto out_delete_comp_queue;
+		}
+
+		use_qpace = false;
+	}
+
 	ret = idr_alloc(&zram_index_idr, zram, 0, 0, GFP_KERNEL);
 	if (ret < 0)
-		goto out_free_dev;
+		goto out_stop_thread;
 	device_id = ret;
 
 	init_rwsem(&zram->init_lock);
@@ -3451,6 +4181,18 @@ out_cleanup_disk:
 	put_disk(zram->disk);
 out_free_idr:
 	idr_remove(&zram_index_idr, device_id);
+out_stop_thread:
+	if (zram->qpace && comp_thread)
+		kill_comp_thread();
+out_delete_comp_queue:
+	if (zram->qpace)
+		zram_delete_compress_queue(DESCRIPTORS_PER_RING - 1);
+out_mempool_exit:
+	if (zram->qpace)
+		mempool_exit(&qpace_acct_pool);
+out_zmeta_pool_exit:
+	if (zram->qpace)
+		mempool_exit(&zmeta_pool);
 out_free_dev:
 	kfree(zram);
 	return ret;
@@ -3491,6 +4233,15 @@ static int zram_remove(struct zram *zram)
 
 	/* del_gendisk drains pending reset_store */
 	WARN_ON_ONCE(claimed && zram->claim);
+
+	/* In contrast, clean mempool and stop thread if use qpace */
+	if (zram->qpace) {
+		if (comp_thread)
+			kill_comp_thread();
+		zram_delete_compress_queue(DESCRIPTORS_PER_RING - 1);
+		mempool_exit(&qpace_acct_pool);
+		mempool_exit(&zmeta_pool);
+	}
 
 	/*
 	 * disksize_store() may be called in between zram_reset_device()
@@ -3643,6 +4394,9 @@ module_exit(zram_exit);
 
 module_param(num_devices, uint, 0);
 MODULE_PARM_DESC(num_devices, "Number of pre-created zram devices");
+
+module_param(qpace_pool_size, uint, 0);
+MODULE_PARM_DESC(qpace_pool_size, "fs_bio_set pool size used by QPaCE");
 
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
