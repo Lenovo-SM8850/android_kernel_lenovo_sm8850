@@ -442,7 +442,7 @@ static bool check_unaccounted(char *buf, ssize_t count,
 	unsigned int nr_entries;
 	struct accounted_call_site *call_site;
 
-	if ((page->flags &
+	if ((page->flags.f &
 		((1UL << PG_lru) | (1UL << PG_swapbacked))))
 		return false;
 
@@ -493,12 +493,12 @@ static ssize_t dump_page_owner_md(char *buf, size_t count,
 					goto dump;
 				break;
 			case 0x4:
-				if (page->flags & (1UL << PG_swapbacked))
+				if (page->flags.f & (1UL << PG_swapbacked))
 					goto dump;
 				break;
 			case 0x8:
-				if ((page->flags & (1UL << PG_lru)) &&
-					!(page->flags & (1UL << PG_swapbacked)))
+				if ((page->flags.f & (1UL << PG_lru)) &&
+					!(page->flags.f & (1UL << PG_swapbacked)))
 					goto dump;
 				break;
 			default:
