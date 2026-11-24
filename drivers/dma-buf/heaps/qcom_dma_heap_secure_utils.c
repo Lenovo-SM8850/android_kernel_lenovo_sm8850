@@ -6,6 +6,7 @@
 
 #include <linux/slab.h>
 #include <soc/qcom/secure_buffer.h>
+#include "qcom_dma_heap_secure_utils.h"
 #include <linux/qcom_dma_heap.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 
