@@ -5731,7 +5731,6 @@ bus_clk_deinit:
 	if (!IS_ERR(msm_host->bus_clk))
 		clk_disable_unprepare(msm_host->bus_clk);
 pltfm_free:
-	sdhci_pltfm_free(pdev);
 	return ret;
 }
 
@@ -5800,7 +5799,6 @@ skip_removing_qos:
 		sdhci_msm_bus_get_and_set_vote(host, 0);
 		sdhci_msm_bus_unregister(&pdev->dev, msm_host);
 	}
-	sdhci_pltfm_free(pdev);
 }
 
 void sdhci_msm_toggle_dat1_gpio(struct sdio_func *func)
