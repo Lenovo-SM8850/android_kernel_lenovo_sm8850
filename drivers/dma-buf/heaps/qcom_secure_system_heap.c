@@ -459,7 +459,6 @@ int qcom_secure_system_heap_restore(void)
 
 static const struct dma_heap_ops system_heap_ops = {
 	.allocate = system_heap_allocate,
-	.get_pool_size = get_pool_size_bytes,
 };
 
 void qcom_secure_system_heap_create(const char *name, const char *secure_system_alias, int vmid)
@@ -502,7 +501,7 @@ void qcom_secure_system_heap_create(const char *name, const char *secure_system_
 	exp_info.ops = &system_heap_ops;
 	exp_info.priv = sys_heap;
 
-	heap = dma_heap_add(&exp_info);
+	heap = qcom_dma_heap_add(&exp_info, get_pool_size_bytes);
 	if (IS_ERR(heap)) {
 		ret = PTR_ERR(heap);
 		goto free_pools;
@@ -517,7 +516,7 @@ void qcom_secure_system_heap_create(const char *name, const char *secure_system_
 	if (secure_system_alias != NULL) {
 		exp_info.name = secure_system_alias;
 
-		heap = dma_heap_add(&exp_info);
+		heap = qcom_dma_heap_add(&exp_info, get_pool_size_bytes);
 		if (IS_ERR(heap)) {
 			pr_err("%s: Failed to create '%s', error is %ld\n", __func__,
 			       secure_system_alias, PTR_ERR(heap));
