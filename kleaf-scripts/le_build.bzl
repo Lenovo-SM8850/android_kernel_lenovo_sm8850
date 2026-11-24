@@ -5,6 +5,7 @@ load(
     "//build/kernel/kleaf:kernel.bzl",
     "ddk_headers",
     "kernel_build_config",
+    "dtbo_image",
     "kernel_images",
     "merged_kernel_uapi_headers",
 )
@@ -103,15 +104,22 @@ def define_single_le_build(
                 """.format(board_bc_extras),
             )
 
+    # kernel_images(build_dtbo = True) passes kernel_build to dtbo_image(), which
+    # no longer has that attribute; build the same target outside kernel_images().
+    if dtbo_list:
+        dtbo_image(
+            name = "{}_images_dtbo".format(stem),
+            srcs = [":{}_dtb_build/{}".format(stem, dtbo) for dtbo in dtbo_list],
+        )
+
     kernel_images(
         name = "{}_images".format(stem),
         kernel_modules_install = ":{}_modules_install".format(stem),
         kernel_build = "{}_dtb_build".format(stem),
         base_kernel_images = None,
-        dtbo_srcs = [":{}_dtb_build/{}".format(stem, dtbo) for dtbo in dtbo_list] if dtbo_list else None,
         build_boot = True,
         build_initramfs = True,
-        build_dtbo = True if dtbo_list else False,
+        build_dtbo = False,
         modules_list = "modules-lists/modules.list.msm.{}".format(name),
         vendor_ramdisk_binaries = get_vendor_ramdisk_binaries(stem, flavor = "le"),
         boot_image_outs = ["boot.img"],
@@ -168,6 +176,7 @@ def define_single_le_build(
         ":{}_modules_install".format(stem),
         "{}_dtb_build".format(stem),
         ":{}_images".format(stem),
+    ] + ([":{}_images_dtbo".format(stem)] if dtbo_list else []) + [
         "{}_merge_msm_uapi_headers".format(stem),
         "{}_dtb_build_config".format(stem),
         "{}_tar_kernel_headers".format(stem),
