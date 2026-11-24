@@ -774,6 +774,12 @@ static int msm_gpio_get(struct gpio_chip *chip, unsigned offset)
 	return !!(val & BIT(g->in_bit));
 }
 
+/* The valid mask lives inside gpiolib; groups past the GPIOs are always valid. */
+static bool msm_line_valid(struct gpio_chip *chip, unsigned int i)
+{
+	return i >= chip->ngpio || gpiochip_line_is_valid(chip, i);
+}
+
 static void msm_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
 {
 	const struct msm_pingroup *g;
@@ -1911,7 +1917,7 @@ static int msm_pinctrl_hibernation_suspend(void)
 
 	/* All normal gpios will have common registers, first save them */
 	for (i = 0; i < soc->ngpios; i++) {
-		if (!test_bit(i, chip->valid_mask))
+		if (!msm_line_valid(chip, i))
 			continue;
 
 		pgroup = &soc->groups[i];
@@ -1929,7 +1935,7 @@ static int msm_pinctrl_hibernation_suspend(void)
 	}
 
 	for ( ; i < soc->ngroups; i++) {
-		if (!test_bit(i, chip->valid_mask))
+		if (!msm_line_valid(chip, i))
 			continue;
 
 		pgroup = &soc->groups[i];
@@ -1968,7 +1974,7 @@ static void msm_pinctrl_hibernation_resume(void)
 
     /* Restore normal gpios */
 	for (i = 0; i < soc->ngpios; i++) {
-		if (!test_bit(i, chip->valid_mask))
+		if (!msm_line_valid(chip, i))
 			continue;
 
 		pgroup = &soc->groups[i];
@@ -1983,7 +1989,7 @@ static void msm_pinctrl_hibernation_resume(void)
 	}
 
 	for ( ; i < soc->ngroups; i++) {
-		if (!test_bit(i, chip->valid_mask))
+		if (!msm_line_valid(chip, i))
 			continue;
 
 		pgroup = &soc->groups[i];
