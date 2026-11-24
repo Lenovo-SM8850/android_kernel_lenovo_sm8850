@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/gunyah/gh_common.h>
 #include <linux/gunyah/gh_rm_drv.h>
+#include <linux/gunyah/gh_rm_heap_manager.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/sizes.h>
 #include "gh_rm_drv_private.h"
