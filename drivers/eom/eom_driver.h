@@ -89,6 +89,9 @@ static inline int read_phy_reg(struct eom_phy_device *phy, u32 offset, u32 *val)
 	return ret;
 }
 
+/* PCIe PHY EOM sequence, implemented per target in pcie_eom_<target>_phy.c */
+int phy_pcie_eom_sequence(struct eom_lane *lane);
+
 /* EOM device sequence index enum */
 enum eom_dev_sequence_index {
 	EOM_DUMMY_INDEX = 0,
