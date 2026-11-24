@@ -22,6 +22,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/property.h>
+#include <linux/qti-hwmon.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thermal.h>
@@ -1229,6 +1230,32 @@ error:
 	return hwdev;
 }
 EXPORT_SYMBOL_GPL(devm_hwmon_device_register_with_info);
+
+static int devm_hwmon_match(struct device *dev, void *res, void *data)
+{
+	struct device **hwdev = res;
+
+	return *hwdev == data;
+}
+
+/**
+ * devm_hwmon_device_unregister - removes a previously registered hwmon device
+ *
+ * @hwdev: the hwmon device to unregister, as returned by
+ *	   devm_hwmon_device_register_with_info()
+ *
+ * The devres entry belongs to the parent of @hwdev. Warns and does nothing if
+ * @hwdev is NULL or has no parent.
+ */
+void devm_hwmon_device_unregister(struct device *hwdev)
+{
+	if (WARN_ON(!hwdev || !hwdev->parent))
+		return;
+
+	WARN_ON(devres_release(hwdev->parent, devm_hwmon_release,
+			       devm_hwmon_match, hwdev));
+}
+EXPORT_SYMBOL_GPL(devm_hwmon_device_unregister);
 
 static char *__hwmon_sanitize_name(struct device *dev, const char *old_name)
 {
