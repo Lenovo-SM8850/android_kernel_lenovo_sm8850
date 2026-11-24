@@ -152,6 +152,7 @@ int socinfo_get_part_count(enum subset_part_type part);
 int socinfo_get_subpart_info(enum subset_part_type part,
 		u32 *part_info,
 		u32 num_parts);
+uint32_t socinfo_get_package_type(void);
 #else
 static inline uint32_t socinfo_get_id(void)
 {
