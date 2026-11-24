@@ -3,82 +3,66 @@ _unprotected_modules_map = {
     "sun_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "sun_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "canoe_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "canoe_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "lahaina_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "lahaina_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "bengal_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "bengal_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "monaco_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "monaco_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "malabar_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "malabar_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "seraph_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "seraph_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "waipio_consolidate": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
     "waipio_perf": [
         # keep sorted
         "drivers/block/zram/zram.ko",
-        "mm/zsmalloc.ko",
     ],
 }
 
