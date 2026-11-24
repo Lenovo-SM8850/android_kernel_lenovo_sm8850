@@ -510,6 +510,9 @@ struct arm_smmu_domain {
 	bool				delayed_s1_trans_enable;
 	u32				secure_vmid;
 	struct gen_pool			*secure_mem_pool;
+	struct mutex			fault_handler_lock; /* Protects callback lifetime */
+	iommu_fault_handler_t		fault_handler;
+	void				*fault_token;
 	fault_handler_irq_t		fault_handler_irq;
 	void				*handler_irq_token;
 
