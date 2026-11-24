@@ -580,7 +580,6 @@ static long get_pool_size_bytes(struct dma_heap *heap)
 
 static const struct dma_heap_ops system_heap_ops = {
 	.allocate = system_heap_allocate,
-	.get_pool_size = get_pool_size_bytes,
 };
 
 void qcom_system_heap_create(const char *name, const char *system_alias, bool uncached)
@@ -616,7 +615,7 @@ void qcom_system_heap_create(const char *name, const char *system_alias, bool un
 	if (ret)
 		goto free_pools;
 
-	heap = dma_heap_add(&exp_info);
+	heap = qcom_dma_heap_add(&exp_info, get_pool_size_bytes);
 	if (IS_ERR(heap)) {
 		ret = PTR_ERR(heap);
 		goto stop_worker;
@@ -631,7 +630,7 @@ void qcom_system_heap_create(const char *name, const char *system_alias, bool un
 	if (system_alias != NULL) {
 		exp_info.name = system_alias;
 
-		heap = dma_heap_add(&exp_info);
+		heap = qcom_dma_heap_add(&exp_info, get_pool_size_bytes);
 		if (IS_ERR(heap)) {
 			pr_err("%s: Failed to create '%s', error is %ld\n", __func__,
 			       system_alias, PTR_ERR(heap));
