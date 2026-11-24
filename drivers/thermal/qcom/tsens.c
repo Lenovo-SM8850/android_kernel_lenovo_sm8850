@@ -608,7 +608,7 @@ static int tsens_dump_persist_data(struct tsens_priv *priv, struct seq_file *s)
  * Return: IRQ_HANDLED
  */
 
-irqreturn_t tsens_cold_irq_thread(int irq, void *data)
+static irqreturn_t tsens_cold_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
 	struct tsens_sensor *s = priv->cold_sensor;
