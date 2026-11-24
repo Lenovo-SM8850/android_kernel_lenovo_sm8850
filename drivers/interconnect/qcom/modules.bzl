@@ -38,6 +38,7 @@ def register_modules(registry):
         srcs = [
             # do not sort
             "drivers/interconnect/qcom/icc-debug.c",
+            "drivers/interconnect/qcom/icc-debug.h",
         ],
         deps = ["//vendor/lenovo/sm8850:private_module_headers"],
     )
