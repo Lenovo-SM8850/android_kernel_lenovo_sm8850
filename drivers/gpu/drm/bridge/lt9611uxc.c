@@ -1452,7 +1452,7 @@ skip_read_edid:
 }
 
 static enum drm_mode_status lt9611uxc_connector_mode_valid(
-	struct drm_connector *connector, struct drm_display_mode *drm_mode)
+	struct drm_connector *connector, const struct drm_display_mode *drm_mode)
 {
 	struct lt9611uxc *pdata = connector_to_lt9611(connector);
 	struct drm_display_mode *mode, *n;
