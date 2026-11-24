@@ -15,6 +15,7 @@
 #include <linux/soc/qcom/battery_charger.h>
 #include <linux/iio/consumer.h>
 #include <media/v4l2-flash-led-class.h>
+#include <linux/soc/qcom/leds-qcom-flash.h>
 
 /* registers definitions */
 #define FLASH_REVISION_REG		0x00
