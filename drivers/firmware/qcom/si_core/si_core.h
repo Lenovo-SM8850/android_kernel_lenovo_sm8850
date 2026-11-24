@@ -45,6 +45,11 @@ static inline void destroy_si_core_wq(void) { }
 
 void release_user_object(struct si_object *object);
 
+struct si_object *erase_si_object(u32 idx);
+
+/* Defined in si_core_async.c, or in si_core_wq.c when CONFIG_QCOM_SI_CORE_WQ is set. */
+ssize_t release_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf);
+
 /* ASYNC message management API. */
 
 /* Auto mapping operation. */
