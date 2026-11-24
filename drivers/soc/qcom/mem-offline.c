@@ -54,7 +54,6 @@ MODULE_PARM_DESC(bypass_send_msg,
 
 static unsigned long start_section_nr, end_section_nr;
 static struct kobject *kobj;
-static unsigned int sections_per_block;
 static atomic_t target_migrate_pages = ATOMIC_INIT(0);
 static u32 offline_granule;
 static bool is_rpm_controller;
@@ -612,7 +611,6 @@ static int mem_online_remaining_blocks(void)
 	pr_debug("mem-offline: memblock_end_of_DRAM 0x%pa\n", &phys_addr);
 
 	block_size = memory_block_size_bytes();
-	sections_per_block = block_size / MIN_MEMORY_BLOCK_SIZE;
 
 	start_section_nr = pfn_to_section_nr(memblock_end_pfn);
 	end_section_nr = pfn_to_section_nr(ram_end_pfn);
