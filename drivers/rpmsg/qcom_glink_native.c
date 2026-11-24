@@ -24,6 +24,7 @@
 #include <linux/suspend.h>
 #include <linux/termios.h>
 #include <linux/ipc_logging.h>
+#include <linux/rpmsg/qcom_glink.h>
 
 #include "drivers/rpmsg/rpmsg_internal.h"
 #include "qcom_glink_native.h"
