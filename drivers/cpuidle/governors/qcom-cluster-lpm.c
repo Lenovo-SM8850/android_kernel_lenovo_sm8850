@@ -253,7 +253,7 @@ static void update_cluster_history(struct lpm_cluster *cluster_gov)
  *			    which are in online for this cluster domain.
  * @cluster_gov: Targeted cluster's lpm data structure
  */
-ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
+static ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
 {
 	int cpu;
 	ktime_t next_wakeup, next_cpu_wakeup;
