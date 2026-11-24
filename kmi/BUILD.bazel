@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Extra KMI symbols the vendor modules import from the GKI kernel.
+# Passed as --//build/kernel/kleaf:user_kmi_symbol_lists=//vendor/lenovo/sm8850/kmi:kmi_symbol_lists
+filegroup(
+    name = "kmi_symbol_lists",
+    srcs = glob(["*.symbols"]),
+    visibility = ["//visibility:public"],
+)
