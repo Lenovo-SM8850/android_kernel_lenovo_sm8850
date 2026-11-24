@@ -3827,9 +3827,13 @@ static int dwc3_msm_power_collapse_por(struct dwc3_msm *mdwc)
 			mdwc3_dis_sending_cm_l1(mdwc);
 	}
 
-	if (mdwc->force_gen1 && dwc->ip == DWC31_IP)
-		dwc3_msm_write_reg_field(mdwc->base, DWC3_LLUCTL,
-				DWC3_LLUCTL_FORCE_GEN1, 1);
+	if (mdwc->force_gen1 && dwc->ip == DWC31_IP) {
+		int i;
+
+		for (i = 0; i < dwc->num_usb3_ports; i++)
+			dwc3_msm_write_reg_field(mdwc->base, DWC3_LLUCTL(i),
+					DWC3_LLUCTL_FORCE_GEN1, 1);
+	}
 
 	return 0;
 }
