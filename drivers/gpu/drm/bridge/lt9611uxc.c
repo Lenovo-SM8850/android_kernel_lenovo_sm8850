@@ -1519,7 +1519,9 @@ static const struct drm_connector_funcs lt9611uxc_connector_funcs = {
 };
 
 
-static int lt9611uxc_bridge_attach(struct drm_bridge *bridge, enum drm_bridge_attach_flags flags)
+static int lt9611uxc_bridge_attach(struct drm_bridge *bridge,
+				   struct drm_encoder *encoder,
+				   enum drm_bridge_attach_flags flags)
 {
 	struct mipi_dsi_host *host;
 	struct mipi_dsi_device *dsi;
@@ -1530,7 +1532,7 @@ static int lt9611uxc_bridge_attach(struct drm_bridge *bridge, enum drm_bridge_at
 						   .node = NULL,
 						 };
 
-	if (!bridge->encoder) {
+	if (!encoder) {
 		DRM_ERROR("Parent encoder object not found");
 		return -ENODEV;
 	}
@@ -1555,7 +1557,7 @@ static int lt9611uxc_bridge_attach(struct drm_bridge *bridge, enum drm_bridge_at
 	pdata->connector.polled = DRM_CONNECTOR_POLL_CONNECT;
 
 	ret = drm_connector_attach_encoder(&pdata->connector,
-						bridge->encoder);
+						encoder);
 	if (ret) {
 		DRM_ERROR("Failed to link up connector to encoder: %d\n", ret);
 		return ret;
