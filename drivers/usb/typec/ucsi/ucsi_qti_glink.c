@@ -25,6 +25,12 @@
 
 #include "drivers/usb/typec/ucsi/ucsi.h"
 
+/* The status word read from the wire keeps the pre-6.18 layout. */
+#define QTI_CONSTAT_PWR_OPMODE(_f_)	((_f_) & GENMASK(2, 0))
+#define QTI_CONSTAT_PARTNER_FLAGS(_f_)	(((_f_) & GENMASK(12, 5)) >> 5)
+#define QTI_CONSTAT_PARTNER_FLAG_USB	1
+#define QTI_CONSTAT_PARTNER_TYPE(_f_)	(((_f_) & GENMASK(15, 13)) >> 13)
+
 /* PPM specific definitions */
 #define MSG_OWNER_UC			32779
 #define MSG_TYPE_REQ_RESP		1
@@ -297,10 +303,10 @@ static int handle_ucsi_read_ack(struct ucsi_dev *udev, void *data, size_t len)
 			val[udev->protocol->change_offset];
 		flags = val[udev->protocol->flags_offset + 1] << 8 |
 			val[udev->protocol->flags_offset];
-		partner_type = UCSI_CONSTAT_PARTNER_TYPE(flags);
-		power_mode = UCSI_CONSTAT_PWR_OPMODE(flags);
-		partner_usb = !!(UCSI_CONSTAT_PARTNER_FLAGS(flags) &
-				 UCSI_CONSTAT_PARTNER_FLAG_USB);
+		partner_type = QTI_CONSTAT_PARTNER_TYPE(flags);
+		power_mode = QTI_CONSTAT_PWR_OPMODE(flags);
+		partner_usb = !!(QTI_CONSTAT_PARTNER_FLAGS(flags) &
+				 QTI_CONSTAT_PARTNER_FLAG_USB);
 		if (connector == 1)
 			C1_analog_audio_present = partner_type == UCSI_CONSTAT_PARTNER_TYPE_AUDIO;
 		else if (connector == 2)
