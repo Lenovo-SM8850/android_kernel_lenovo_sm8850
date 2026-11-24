@@ -106,9 +106,10 @@ static char android_boot_dev[ANDROID_BOOT_DEV_MAX];
 
 static DEFINE_PER_CPU(struct freq_qos_request, qos_min_req);
 
-int ufsqcom_dump_regs(struct ufs_hba *hba, size_t offset, size_t len,
-		     const char *prefix, enum ufshcd_res id)
+static int ufsqcom_dump_regs(struct ufs_hba *hba, size_t offset, size_t len,
+		     const char *prefix, enum ufs_qcom_res id)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	u32 *regs;
 	size_t pos;
 
@@ -120,7 +121,7 @@ int ufsqcom_dump_regs(struct ufs_hba *hba, size_t offset, size_t len,
 		return -ENOMEM;
 
 	for (pos = 0; pos < len; pos += 4)
-		regs[pos / 4] = readl(hba->res[id].base + offset + pos);
+		regs[pos / 4] = readl(host->res[id].base + offset + pos);
 
 	print_hex_dump(KERN_ERR, prefix,
 		       len > 4 ? DUMP_PREFIX_OFFSET : DUMP_PREFIX_NONE,
@@ -5293,7 +5294,7 @@ static void ufs_qcom_fixup_dev_quirks(struct ufs_hba *hba)
 }
 
 /* Resources */
-static const struct ufshcd_res_info ufs_res_info[RES_MAX] = {
+static const struct ufs_qcom_res_info ufs_res_info[RES_MAX] = {
 	{.name = "ufs_mem",},
 	{.name = "mcq",},
 	/* Submission Queue DAO */
@@ -5310,15 +5311,16 @@ static const struct ufshcd_res_info ufs_res_info[RES_MAX] = {
 
 static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct platform_device *pdev = to_platform_device(hba->dev);
-	struct ufshcd_res_info *res;
+	struct ufs_qcom_res_info *res;
 	struct resource *res_mem, *res_mcq;
 	int i, ret;
 
-	memcpy(hba->res, ufs_res_info, sizeof(ufs_res_info));
+	memcpy(host->res, ufs_res_info, sizeof(ufs_res_info));
 
 	for (i = 0; i < RES_MAX; i++) {
-		res = &hba->res[i];
+		res = &host->res[i];
 		res->resource = platform_get_resource_byname(pdev,
 							     IORESOURCE_MEM,
 							     res->name);
@@ -5344,7 +5346,7 @@ static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
 	}
 
 	/* MCQ resource provided in DT */
-	res = &hba->res[RES_MCQ];
+	res = &host->res[RES_MCQ];
 	/* Bail if MCQ resource is provided */
 	if (res->base)
 		goto out;
@@ -5386,12 +5388,13 @@ ioremap_err:
 
 static int ufs_qcom_op_runtime_config(struct ufs_hba *hba)
 {
-	struct ufshcd_res_info *mem_res, *sqdao_res;
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_qcom_res_info *mem_res, *sqdao_res;
 	struct ufshcd_mcq_opr_info_t *opr;
 	int i;
 
-	mem_res = &hba->res[RES_UFS];
-	sqdao_res = &hba->res[RES_MCQ_SQD];
+	mem_res = &host->res[RES_UFS];
+	sqdao_res = &host->res[RES_MCQ_SQD];
 
 	if (!mem_res->base || !sqdao_res->base)
 		return -EINVAL;
@@ -5415,7 +5418,8 @@ static int ufs_qcom_get_hba_mac(struct ufs_hba *hba)
 static int ufs_qcom_get_outstanding_cqs(struct ufs_hba *hba,
 					unsigned long *ocqs)
 {
-	struct ufshcd_res_info *mcq_vs_res = &hba->res[RES_MCQ_VS];
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_qcom_res_info *mcq_vs_res = &host->res[RES_MCQ_VS];
 
 	if (!mcq_vs_res->base)
 		return -EINVAL;
