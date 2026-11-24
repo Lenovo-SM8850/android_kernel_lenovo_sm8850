@@ -11,6 +11,7 @@
 
 #include <soc/qcom/secure_buffer.h>
 #include "drivers/iommu/iommu-pages.h"
+#include "qcom-io-pgtable-alloc.h"
 
 struct io_pgtable_pool {
 	u32 vmid;
@@ -26,6 +27,18 @@ static atomic_long_t page_pool_count = ATOMIC_LONG_INIT(0);
 static bool is_secure_vmid(u32 vmid)
 {
 	return !!vmid;
+}
+
+static struct page *qcom_iommu_alloc_page(gfp_t gfp)
+{
+	void *virt = iommu_alloc_pages_sz(gfp, PAGE_SIZE);
+
+	return virt ? virt_to_page(virt) : NULL;
+}
+
+static void qcom_iommu_free_page(struct page *page)
+{
+	iommu_free_pages(page_address(page));
 }
 
 static int io_pgtable_hyp_assign_page(u32 vmid, struct page *page)
@@ -123,7 +136,7 @@ static void io_pgtable_pool_release(struct kref *ref)
 	page = __alloc_page_from_pool(&pool->page_pool);
 	while (page) {
 		if (!secure_vmid || !io_pgtable_hyp_unassign_page(pool->vmid, page))
-			__iommu_free_pages(page, 0);
+			qcom_iommu_free_page(page);
 
 		page = __alloc_page_from_pool(&pool->page_pool);
 	}
@@ -219,7 +232,7 @@ struct page *qcom_io_pgtable_alloc_page(u32 vmid, gfp_t gfp)
 	if (page)
 		return page;
 
-	page = __iommu_alloc_pages(gfp, 0);
+	page = qcom_iommu_alloc_page(gfp);
 	if (!page)
 		return NULL;
 	/* The page may be inaccessible if this is true, so leak it. */
@@ -299,7 +312,7 @@ static unsigned long io_pgtable_alloc_scan_objects(struct shrinker *shrinker,
 		list_del(&page->lru);
 
 		if (!is_secure_vmid(vmid) || !io_pgtable_hyp_unassign_page(vmid, page))
-			__iommu_free_pages(page, 0);
+			qcom_iommu_free_page(page);
 		else
 			count--;
 	}
