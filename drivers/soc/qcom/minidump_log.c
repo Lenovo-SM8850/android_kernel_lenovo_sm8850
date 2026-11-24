@@ -102,6 +102,7 @@ static bool is_vmap_stack __read_mostly;
 #include <trace/hooks/ftrace_dump.h>
 #include <linux/ring_buffer.h>
 #include <linux/trace_seq.h>
+#include "minidump_private.h"
 
 #define MD_FTRACE_BUF_SIZE	SZ_2M
 #define MD_FTRACE_BUF_MARKER	"==END=="
