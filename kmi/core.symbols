@@ -1,0 +1,20 @@
+[abi_symbol_list]
+  __lruvec_stat_mod_folio
+  __root_device_register
+  __traceiter_android_vh_gic_v3_suspend
+  __traceiter_android_vh_thermal_pm_notify_suspend
+  __tracepoint_android_vh_gic_v3_suspend
+  __tracepoint_android_vh_thermal_pm_notify_suspend
+  gether_attach_gadget
+  gether_detach_gadget
+  gic_v3_cpu_init
+  gic_v3_dist_init
+  gic_v3_dist_wait_for_rwp
+  gpio_device_find_by_fwnode
+  gpio_device_put
+  gpiochip_free_own_desc
+  gpiochip_request_own_desc
+  ioremap_prot
+  root_device_unregister
+  v4l2_prio_close
+  v4l2_prio_open
