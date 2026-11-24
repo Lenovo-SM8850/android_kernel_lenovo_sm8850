@@ -15,6 +15,11 @@
 
 #include <linux/mem-buf-exporter.h>
 
+struct dma_heap *qcom_dma_heap_add(const struct dma_heap_export_info *exp_info,
+				   long (*get_pool_size)(struct dma_heap *heap));
+
+long dma_heap_try_get_pool_size_kb(void);
+
 void qcom_store_dma_buf_fops(struct file *file);
 
 static inline struct dma_buf *qcom_dma_buf_export(struct dma_buf_export_info *exp_info,
