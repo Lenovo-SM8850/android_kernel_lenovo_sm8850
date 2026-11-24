@@ -42,6 +42,7 @@ def define_private_headers():
         ("//common:drivers/thermal/thermal_core.h", "drivers/thermal/thermal_core.h"),
         ("//common:drivers/thermal/thermal_hwmon.h", "drivers/thermal/thermal_hwmon.h"),
         ("//common:drivers/tty/hvc/hvc_console.h", "drivers/tty/hvc/hvc_console.h"),
+        ("//common:drivers/ufs/core/ufs_trace_types.h", "drivers/ufs/core/ufs_trace_types.h"),
         ("//common:drivers/ufs/host/ufshcd-pltfrm.h", "drivers/ufs/host/ufshcd-pltfrm.h"),
         ("//common:drivers/usb/dwc3/core.h", "drivers/usb/dwc3/core.h"),
         ("//common:drivers/usb/dwc3/debug.h", "drivers/usb/dwc3/debug.h"),
