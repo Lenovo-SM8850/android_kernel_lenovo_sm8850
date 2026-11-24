@@ -917,4 +917,20 @@ bool mhi_queue_is_full(struct mhi_device *mhi_dev, enum dma_data_direction dir);
  */
 int mhi_get_channel_doorbell_offset(struct mhi_controller *mhi_cntrl, u32 *chdb_offset);
 
+/**
+ * mhi_stop_transfer - Stop the transfer state of the device channels
+ * @mhi_dev: Device associated with the channels
+ *
+ * Return: 0 if the update succeeds, a negative error code otherwise
+ */
+int mhi_stop_transfer(struct mhi_device *mhi_dev);
+
+/**
+ * mhi_start_transfer - Start the transfer state of the device channels
+ * @mhi_dev: Device associated with the channels
+ *
+ * Return: 0 if the update succeeds, a negative error code otherwise
+ */
+int mhi_start_transfer(struct mhi_device *mhi_dev);
+
 #endif /* _MHI_H_ */
