@@ -861,7 +861,7 @@ static int report_iommu_fault_helper(struct arm_smmu_domain *smmu_domain,
 {
 	u32 fsr, fsynr;
 	unsigned long iova;
-	int flags;
+	int flags, ret;
 
 	fsr = arm_smmu_cb_read(smmu, idx, ARM_SMMU_CB_FSR);
 	fsynr = arm_smmu_cb_read(smmu, idx, ARM_SMMU_CB_FSYNR0);
@@ -879,8 +879,17 @@ static int report_iommu_fault_helper(struct arm_smmu_domain *smmu_domain,
 		flags |= IOMMU_FAULT_TRANSACTION_STALLED;
 
 
-	return report_iommu_fault(&smmu_domain->domain,
+	ret = report_iommu_fault(&smmu_domain->domain,
 				 smmu->dev, iova, flags);
+
+	/* report_iommu_fault() returns -ENOSYS when no core handler is installed. */
+	mutex_lock(&smmu_domain->fault_handler_lock);
+	if (ret == -ENOSYS && smmu_domain->fault_handler)
+		ret = smmu_domain->fault_handler(&smmu_domain->domain,
+				smmu->dev, iova, flags, smmu_domain->fault_token);
+	mutex_unlock(&smmu_domain->fault_handler_lock);
+
+	return ret;
 }
 
 static int arm_smmu_get_fault_ids(struct iommu_domain *domain,
@@ -1802,6 +1811,7 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 		return NULL;
 
 	mutex_init(&smmu_domain->init_mutex);
+	mutex_init(&smmu_domain->fault_handler_lock);
 	spin_lock_init(&smmu_domain->cb_lock);
 	spin_lock_init(&smmu_domain->sync_lock);
 	spin_lock_init(&smmu_domain->iotlb_gather_lock);
@@ -3107,6 +3117,18 @@ static int arm_smmu_set_fault_model(struct iommu_domain *domain, int fault_model
 	return ret;
 }
 
+static void arm_smmu_set_fault_handler(struct iommu_domain *domain,
+				       iommu_fault_handler_t handler, void *token)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	/* Call outside the fault callback; clearing waits for active callbacks. */
+	mutex_lock(&smmu_domain->fault_handler_lock);
+	smmu_domain->fault_token = token;
+	smmu_domain->fault_handler = handler;
+	mutex_unlock(&smmu_domain->fault_handler_lock);
+}
+
 static void arm_smmu_set_fault_handler_irq(struct iommu_domain *domain,
 		fault_handler_irq_t handler_irq, void *token)
 {
@@ -3187,6 +3209,7 @@ static struct qcom_iommu_ops arm_smmu_ops = {
 	.get_asid_nr			= arm_smmu_get_asid_nr,
 	.set_secure_vmid		= arm_smmu_set_secure_vmid,
 	.set_fault_model		= arm_smmu_set_fault_model,
+	.set_fault_handler		= arm_smmu_set_fault_handler,
 	.set_fault_handler_irq		= arm_smmu_set_fault_handler_irq,
 	.enable_s1_translation		= arm_smmu_enable_s1_translation,
 	.get_mappings_configuration	= arm_smmu_get_mappings_configuration,

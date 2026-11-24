@@ -92,6 +92,8 @@ struct qcom_iommu_ops {
 	int (*get_asid_nr)(struct iommu_domain *domain);
 	int (*set_secure_vmid)(struct iommu_domain *domain, enum vmid vmid);
 	int (*set_fault_model)(struct iommu_domain *domain, int fault_model);
+	void (*set_fault_handler)(struct iommu_domain *domain,
+				  iommu_fault_handler_t handler, void *token);
 	void (*set_fault_handler_irq)(struct iommu_domain *domain,
 			fault_handler_irq_t handler_irq, void *token);
 	int (*enable_s1_translation)(struct iommu_domain *domain);
@@ -128,6 +130,12 @@ int qcom_iommu_get_asid_nr(struct iommu_domain *domain);
 int qcom_iommu_set_secure_vmid(struct iommu_domain *domain, enum vmid vmid);
 
 int qcom_iommu_set_fault_model(struct iommu_domain *domain, int fault_model);
+
+int qcom_iommu_set_fault_handler(struct iommu_domain *domain,
+				 iommu_fault_handler_t handler, void *token);
+
+int qcom_iommu_set_fault_handler_irq(struct iommu_domain *domain,
+		fault_handler_irq_t handler_irq, void *token);
 
 int qcom_iommu_enable_s1_translation(struct iommu_domain *domain);
 
