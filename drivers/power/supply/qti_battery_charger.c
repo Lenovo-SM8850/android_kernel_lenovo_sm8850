@@ -2166,7 +2166,7 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	int rc;
 
 	psy_cfg.drv_data = bcdev;
-	psy_cfg.of_node = bcdev->dev->of_node;
+	psy_cfg.fwnode = dev_fwnode(bcdev->dev);
 	if (bcdev->psy_list[PSY_TYPE_USB2].prop_count)
 		psy_cfg.attr_grp = dual_usb_reset_groups;
 	bcdev->psy_list[PSY_TYPE_USB].psy =
