@@ -2262,8 +2262,9 @@ static ssize_t debug_stat_show(struct device *dev,
 
 	guard(rwsem_read)(&zram->init_lock);
 	ret = sysfs_emit(buf,
-			"version: %d\n0 %8llu\n",
+			"version: %d\n%8llu %8llu\n",
 			version,
+			(u64)atomic64_read(&zram->stats.writestall),
 			(u64)atomic64_read(&zram->stats.miss_free));
 
 	return ret;
@@ -3054,6 +3055,7 @@ static void zram_compress_success_handler(struct qpace_event_descriptor *ed, int
 	memalloc_noreclaim_restore(no_reclaim);
 	if (IS_ERR_VALUE(handle)) {
 		zram_abandon_requests(&comp_control);
+		atomic64_inc(&zmeta->zram->stats.writestall);
 		zram_qpace_req_err_handler(zmeta);
 		return;
 	}
@@ -3158,6 +3160,7 @@ static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
 
 	/* Same waiting as for the requests below */
 	while (!(acct = mempool_alloc(&qpace_acct_pool, GFP_NOWAIT))) {
+		atomic64_inc(&zram->stats.writestall);
 		qpace_congestion_wait(HZ/10);
 	}
 
@@ -3181,6 +3184,7 @@ static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
 		 */
 		while (!(zmeta =
 			    mempool_alloc(&zmeta_pool, GFP_NOWAIT))) {
+			atomic64_inc(&zram->stats.writestall);
 			qpace_congestion_wait(HZ/10);
 		}
 
