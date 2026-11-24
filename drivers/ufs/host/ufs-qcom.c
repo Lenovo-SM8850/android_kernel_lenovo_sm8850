@@ -1731,23 +1731,23 @@ static void ufs_qcom_set_esi_affinity_hint(struct ufs_hba *hba)
 	if (!host->esi_affinity_mask)
 		return;
 
-	msi_lock_descs(hba->dev);
-	msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
-		/* Affine IRQ for each desc parsed from DT node */
-		mask = get_cpu_mask(host->esi_affinity_mask[i]);
-		if (!cpumask_subset(mask, cpu_possible_mask)) {
-			dev_err(hba->dev, "Invalid esi-cpu affinity mask passed, using default\n");
-			mask = cpu_possible_mask;
-		}
+	scoped_guard(msi_descs_lock, hba->dev) {
+		msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
+			/* Affine IRQ for each desc parsed from DT node */
+			mask = get_cpu_mask(host->esi_affinity_mask[i]);
+			if (!cpumask_subset(mask, cpu_possible_mask)) {
+				dev_err(hba->dev, "Invalid esi-cpu affinity mask passed, using default\n");
+				mask = cpu_possible_mask;
+			}
 
-		irq_modify_status(desc->irq, clear, set);
-		ret = irq_set_affinity_hint(desc->irq, mask);
-		if (ret < 0)
-			dev_err(hba->dev, "%s: Failed to set affinity hint to cpu %d for ESI %d, err = %d\n",
-					__func__, i, desc->irq, ret);
-		i++;
+			irq_modify_status(desc->irq, clear, set);
+			ret = irq_set_affinity_hint(desc->irq, mask);
+			if (ret < 0)
+				dev_err(hba->dev, "%s: Failed to set affinity hint to cpu %d for ESI %d, err = %d\n",
+						__func__, i, desc->irq, ret);
+			i++;
+		}
 	}
-	msi_unlock_descs(hba->dev);
 }
 
 static int ufs_qcom_cpu_online(unsigned int cpu)
@@ -5461,29 +5461,29 @@ static int ufs_qcom_config_esi(struct ufs_hba *hba)
 		return ret;
 	}
 
-	msi_lock_descs(hba->dev);
-	msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
-		ret = devm_request_irq(hba->dev, desc->irq,
-				       ufs_qcom_mcq_esi_handler,
-				       IRQF_SHARED, "qcom-mcq-esi", desc);
-		if (ret) {
-			dev_err(hba->dev, "%s: Fail to request IRQ for %d, err = %d\n",
-				__func__, desc->irq, ret);
-			failed_desc = desc;
-			break;
+	scoped_guard(msi_descs_lock, hba->dev) {
+		msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
+			ret = devm_request_irq(hba->dev, desc->irq,
+					       ufs_qcom_mcq_esi_handler,
+					       IRQF_SHARED, "qcom-mcq-esi", desc);
+			if (ret) {
+				dev_err(hba->dev, "%s: Fail to request IRQ for %d, err = %d\n",
+					__func__, desc->irq, ret);
+				failed_desc = desc;
+				break;
+			}
 		}
 	}
-	msi_unlock_descs(hba->dev);
 
 	if (ret) {
 		/* Rewind */
-		msi_lock_descs(hba->dev);
-		msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
-			if (desc == failed_desc)
-				break;
-			devm_free_irq(hba->dev, desc->irq, desc);
+		scoped_guard(msi_descs_lock, hba->dev) {
+			msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
+				if (desc == failed_desc)
+					break;
+				devm_free_irq(hba->dev, desc->irq, desc);
+			}
 		}
-		msi_unlock_descs(hba->dev);
 		platform_device_msi_free_irqs_all(hba->dev);
 		return ret;
 	}
