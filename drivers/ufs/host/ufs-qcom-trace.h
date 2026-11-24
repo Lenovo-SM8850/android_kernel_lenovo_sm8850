@@ -11,6 +11,8 @@
 
 #include <linux/tracepoint.h>
 
+#include "drivers/ufs/core/ufs_trace_types.h"
+
 #define str_opcode(opcode)						\
 	__print_symbolic(opcode,					\
 		{ WRITE_16,		"WRITE_16" },			\
