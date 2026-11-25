@@ -1197,11 +1197,19 @@ static int devm_hwmon_match(struct device *dev, void *res, void *data)
 /**
  * devm_hwmon_device_unregister - removes a previously registered hwmon device
  *
- * @dev: the parent device of the device to unregister
+ * @hwdev: the hwmon device to unregister, as returned by
+ *	   devm_hwmon_device_register_with_info()
+ *
+ * The devres entry belongs to the parent of @hwdev. Warns and does nothing if
+ * @hwdev is NULL or has no parent.
  */
-void devm_hwmon_device_unregister(struct device *dev)
+void devm_hwmon_device_unregister(struct device *hwdev)
 {
-	WARN_ON(devres_release(dev, devm_hwmon_release, devm_hwmon_match, dev));
+	if (WARN_ON(!hwdev || !hwdev->parent))
+		return;
+
+	WARN_ON(devres_release(hwdev->parent, devm_hwmon_release,
+			       devm_hwmon_match, hwdev));
 }
 EXPORT_SYMBOL_GPL(devm_hwmon_device_unregister);
 
