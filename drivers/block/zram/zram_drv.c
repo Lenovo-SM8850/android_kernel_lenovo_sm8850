@@ -1595,11 +1595,6 @@ static struct qpace_request_queue comp_out_queue = {
 	.request_arr = comp_out_arr,
 };
 
-static struct qpace_request copy_out_arr[DESCRIPTORS_PER_RING];
-static struct qpace_request_queue copy_out_queue = {
-	.request_arr = copy_out_arr,
-};
-
 static DECLARE_WAIT_QUEUE_HEAD(qpace_compress_wait);
 
 static struct task_struct *comp_thread;
@@ -1886,19 +1881,6 @@ static int enqueue_from_overflow_list(struct qpace_control *qpace_ctl)
 	return consumed;
 }
 
-static inline void zram_copy_queue(struct qpace_request_meta *zmeta,
-				   phys_addr_t compressed_input_addr,
-				   phys_addr_t output_addr,
-				   unsigned int size)
-{
-	int pos = qpace_queue_copy(COPY_RING, compressed_input_addr,
-			 output_addr, size);
-
-	copy_out_queue.request_arr[pos].zmeta = zmeta;
-
-	zram_ring_increment(&copy_out_queue);
-}
-
 static void zram_compress_success_handler(struct qpace_event_descriptor *ed, int ed_index)
 {
 	unsigned long handle;
@@ -1982,30 +1964,6 @@ static void zram_compress_success_handler(struct qpace_event_descriptor *ed, int
 	zs_unmap_object(zmeta->zram->mem_pool, handle);
 	atomic64_add(comp_len, &zmeta->zram->stats.compr_data_size);
 	zram_write_finish(zmeta, comp_len, 0, 0);
-}
-
-static void __maybe_unused zram_copy_success_handler(struct qpace_event_descriptor *ed,
-						     int ed_index)
-{
-	struct qpace_request_meta *zmeta = copy_out_queue.request_arr[ed_index].zmeta;
-
-	if (zmeta->bio->bi_status == BLK_STS_IOERR) {
-		zram_qpace_req_err_handler(zmeta);
-		return;
-	}
-
-	atomic64_add(ed->size, &zmeta->zram->stats.compr_data_size);
-	zram_write_finish(zmeta, ed->size, 0, 0);
-}
-
-static void __maybe_unused zram_copy_failure_handler(struct qpace_event_descriptor *ed,
-						     int ed_index)
-{
-	struct qpace_request_meta *zmeta = copy_out_queue.request_arr[ed_index].zmeta;
-
-	pr_debug("Copy failed! err=%d\n", ed->completion_code);
-
-	zram_qpace_req_err_handler(zmeta);
 }
 
 static int zram_qpace_comp(void *unused)
