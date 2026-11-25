@@ -60,6 +60,7 @@ static unsigned int num_devices = 1;
 static unsigned int qpace_pool_size = (1 << 14);
 
 static mempool_t zmeta_pool;
+static mempool_t qpace_acct_pool;
 /*
  * Pages that compress to sizes equals or greater than this are stored
  * uncompressed in memory.
@@ -1550,6 +1551,16 @@ out:
 	return ret;
 }
 
+/*
+ * Per-bio accounting, from its own pool: it lives until the last request of
+ * the bio completes, so it must not hold an element of zmeta_pool.
+ */
+struct qpace_bio_acct {
+	struct bio *bio;
+	atomic_t pending;
+	unsigned long start_time;
+};
+
 struct qpace_request_meta {
 	struct zram *zram;
 	struct bio *bio;
@@ -1557,6 +1568,7 @@ struct qpace_request_meta {
 	u32 bdev_page_index;
 	unsigned long handle;
 	struct list_head list_node;
+	struct qpace_bio_acct *acct;
 };
 
 struct qpace_request {
@@ -1644,21 +1656,35 @@ static void clear_qpace_congested(int overflow_consumed)
 		wake_up_nr(&qpace_compress_wait, overflow_consumed);
 }
 
+/*
+ * Drop one reference of the bio's pending count, the submitter holds one
+ * and every request another. The last drop ends the accounting and frees
+ * @acct, nothing of it is used after that.
+ */
+static void qpace_bio_put(struct qpace_bio_acct *acct)
+{
+	struct bio *bio = acct->bio;
+
+	if (atomic_dec_and_test(&acct->pending)) {
+		bio_end_io_acct(bio, acct->start_time);
+		mempool_free(acct, &qpace_acct_pool);
+	}
+
+	bio_endio(bio);
+}
+
+/* Completes the request and frees @zmeta */
 static inline void do_end_bio(struct qpace_request_meta *zmeta)
 {
 	struct zram *zram = zmeta->zram;
 	struct bio *bio = zmeta->bio;
+	struct qpace_bio_acct *acct = zmeta->acct;
 
 	if (bio->bi_status == BLK_STS_IOERR)
 		atomic64_inc(&zram->stats.failed_writes);
 
-	bio_end_io_acct(bio, bio_start_io_acct(bio));
-	bio_endio(bio);
-}
-
-static void put_qpace_request_meta(struct qpace_request_meta *zmeta)
-{
 	mempool_free(zmeta, &zmeta_pool);
+	qpace_bio_put(acct);
 }
 
 static int zram_write_finish(struct qpace_request_meta *zmeta,
@@ -1699,7 +1725,6 @@ static int zram_write_finish(struct qpace_request_meta *zmeta,
 	atomic64_inc(&zram->stats.pages_stored);
 
 	do_end_bio(zmeta);
-	put_qpace_request_meta(zmeta);
 
 	return 0;
 }
@@ -1708,7 +1733,6 @@ static void zram_qpace_req_err_handler(struct qpace_request_meta *zmeta)
 {
 	zmeta->bio->bi_status = BLK_STS_IOERR;
 	do_end_bio(zmeta);
-	put_qpace_request_meta(zmeta);
 }
 
 static inline void zram_ring_increment(struct qpace_request_queue *queue)
@@ -2040,8 +2064,19 @@ static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
 {
 	struct bvec_iter iter = bio->bi_iter;
 	struct qpace_request_meta *zmeta;
+	struct qpace_bio_acct *acct;
 	int ret = 0;
 
+	/* Same waiting as for the requests below */
+	while (!(acct = mempool_alloc(&qpace_acct_pool, GFP_NOWAIT))) {
+		atomic64_inc(&zram->stats.writestall);
+		qpace_congestion_wait(HZ/10);
+	}
+
+	acct->bio = bio;
+	/* One reference for the submitter, put below */
+	atomic_set(&acct->pending, 1);
+	acct->start_time = bio_start_io_acct(bio);
 
 	do {
 		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
@@ -2073,6 +2108,9 @@ static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
 		 */
 		bio_inc_remaining(bio);
 
+		atomic_inc(&acct->pending);
+		zmeta->acct = acct;
+
 		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
 		if (bv.bv_len != PAGE_SIZE) {
 			pr_err("%s: Offset leads to non-page-sized request\n", __func__);
@@ -2094,7 +2132,7 @@ static int qpace_zram_submit_bio(struct zram *zram, struct bio *bio,
 	} while (iter.bi_size);
 
 	/* release original bio refcount */
-	bio_endio(bio);
+	qpace_bio_put(acct);
 
 	return ret;
 }
@@ -2883,6 +2921,12 @@ static int zram_add(void)
 			ret = -ENOMEM;
 			goto free_zram;
 		}
+		if (mempool_init_kmalloc_pool(&qpace_acct_pool, qpace_pool_size,
+			sizeof(struct qpace_bio_acct))) {
+			pr_err("qpace bio accounting mempool create failed\n");
+			ret = -ENOMEM;
+			goto out_zmeta_pool_exit;
+		}
 		/*
 		 * qpace case is asynchronous, need to allocate bio. Increase
 		 * bio pool to qpace_pool_size to mitigate bio allocation
@@ -2961,6 +3005,9 @@ delete_comp_queue:
 		zram_delete_compress_queue(DESCRIPTORS_PER_RING - 1);
 mempool_exit:
 	if (zram->qpace)
+		mempool_exit(&qpace_acct_pool);
+out_zmeta_pool_exit:
+	if (zram->qpace)
 		mempool_exit(&zmeta_pool);
 free_zram:
 	kfree(zram);
@@ -3008,6 +3055,7 @@ static int zram_remove(struct zram *zram)
 		if (comp_thread)
 			kill_comp_thread();
 		zram_delete_compress_queue(DESCRIPTORS_PER_RING - 1);
+		mempool_exit(&qpace_acct_pool);
 		mempool_exit(&zmeta_pool);
 	}
 
