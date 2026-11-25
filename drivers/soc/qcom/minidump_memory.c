@@ -498,7 +498,7 @@ static ssize_t dump_page_owner_md(char *buf, size_t count,
 				break;
 			case 0x8:
 				if ((page->flags & (1UL << PG_lru)) &&
-					~(page->flags & (1UL << PG_swapbacked)))
+					!(page->flags & (1UL << PG_swapbacked)))
 					goto dump;
 				break;
 			default:
