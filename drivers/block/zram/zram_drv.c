@@ -1842,10 +1842,11 @@ static void zram_abandon_requests(struct qpace_control *qpace_ctl)
 
 	mutex_lock(&qpace_ctl->queue_overflow_list_lock);
 	num_to_drop = qpace_ctl->overflow_list_count / 2;
-	list_for_each_entry_safe(zmeta, tmp,
-				 &qpace_ctl->queue_overflow_list,
-				 list_node) {
-		if (++i >= num_to_drop)
+	/* New requests are added at the head, the oldest are at the tail */
+	list_for_each_entry_safe_reverse(zmeta, tmp,
+					 &qpace_ctl->queue_overflow_list,
+					 list_node) {
+		if (i++ >= num_to_drop)
 			break;
 		list_del(&zmeta->list_node);
 		qpace_ctl->overflow_list_count--;
