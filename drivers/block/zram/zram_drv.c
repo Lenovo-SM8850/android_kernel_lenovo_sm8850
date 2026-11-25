@@ -2951,6 +2951,7 @@ static int zram_add(void)
 		 * only allowed to enter once, unlikely to fail and if it fails
 		 * qpace functionality will be broken.
 		 */
+		reinit_completion(&comp_control.work_available);
 		comp_thread = kthread_run(zram_qpace_comp, NULL, "zram_comp");
 		if (IS_ERR(comp_thread)) {
 			pr_warn("Failed to run zram_qpace_comp\n");
