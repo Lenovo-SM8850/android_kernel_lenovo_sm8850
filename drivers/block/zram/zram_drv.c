@@ -2856,6 +2856,13 @@ static void kill_comp_thread(void)
 	complete_all(&comp_control.work_available);
 	kthread_stop(comp_thread);
 	comp_thread = NULL;
+	/*
+	 * No new requests arrive anymore. Wait for a running timer callback
+	 * and drop a pending one. The thread can be started again, so the
+	 * timer is not shut down.
+	 */
+	timer_delete_sync(&comp_control.work_available_timer);
+	WRITE_ONCE(comp_control.queue_non_empty, false);
 }
 
 /*
