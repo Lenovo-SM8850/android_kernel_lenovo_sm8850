@@ -3034,19 +3034,20 @@ static int zram_remove(struct zram *zram)
 		zram_reset_device(zram);
 	}
 
-	/* In contrast, clean mempool and stop thread if use qpace */
-	if (zram->qpace) {
-		mempool_exit(&zmeta_pool);
-		if (comp_thread)
-			kill_comp_thread();
-	}
-
 	pr_info("Removed device: %s\n", zram->disk->disk_name);
 
 	del_gendisk(zram->disk);
 
 	/* del_gendisk drains pending reset_store */
 	WARN_ON_ONCE(claimed && zram->claim);
+
+	/* In contrast, clean mempool and stop thread if use qpace */
+	if (zram->qpace) {
+		if (comp_thread)
+			kill_comp_thread();
+		zram_delete_compress_queue(DESCRIPTORS_PER_RING - 1);
+		mempool_exit(&zmeta_pool);
+	}
 
 	/*
 	 * disksize_store() may be called in between zram_reset_device()
