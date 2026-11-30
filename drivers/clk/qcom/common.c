@@ -16,6 +16,7 @@
 #include <linux/clk.h>
 #include <linux/interconnect.h>
 #include <linux/pm_clock.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/mfd/syscon.h>
 
@@ -572,6 +573,7 @@ void qcom_cc_sync_state(struct device *dev, const struct qcom_cc_desc *desc)
 {
 	dev_info(dev, "sync_state\n");
 	clk_sync_state(dev);
+	of_genpd_sync_state(dev->of_node);
 
 	clk_vdd_proxy_unvote(dev, desc);
 }
