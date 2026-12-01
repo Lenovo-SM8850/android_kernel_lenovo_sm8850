@@ -7280,16 +7280,23 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 put_dwc3:
 	usb_role_switch_unregister(mdwc->role_switch);
-	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
-		icc_put(mdwc->icc_paths[i]);
 
 	if (mdwc->retimer)
 		typec_retimer_put(mdwc->retimer);
 
 err:
+	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
+		icc_put(mdwc->icc_paths[i]);
+	if (diag_dload) {
+		iounmap(diag_dload);
+		diag_dload = NULL;
+	}
 	destroy_workqueue(mdwc->sm_usb_wq);
 	destroy_workqueue(mdwc->dwc3_wq);
 	usb_put_redriver(mdwc->redriver);
+	dwc3_msm_debug_exit(mdwc);
+	ipc_log_context_destroy(dwc_trace_ipc_log_ctxt);
+	dwc_trace_ipc_log_ctxt = NULL;
 put_pd:
 	dwc3_msm_modeled_domain_detach(mdwc);
 	return ret;
@@ -7312,8 +7319,10 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int i, ret_pm;
 
-	if (diag_dload)
+	if (diag_dload) {
 		iounmap(diag_dload);
+		diag_dload = NULL;
+	}
 	usb_role_switch_unregister(mdwc->role_switch);
 
 	if (mdwc->dpdm_nb.notifier_call) {
