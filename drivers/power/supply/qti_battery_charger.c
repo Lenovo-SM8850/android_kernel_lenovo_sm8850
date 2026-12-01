@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
+#include <linux/remoteproc.h>
 #include <linux/rpmsg.h>
 #include <linux/mutex.h>
 #include <linux/pm_wakeup.h>
@@ -71,6 +72,7 @@
 #define WLS_FW_BUF_SIZE			128
 #define CPS_WLS_FW_BUF_SIZE		256
 #define DEFAULT_RESTRICT_FCC_UA		1000000
+#define BC_GLINK_ERR_RESET_COUNT	20
 
 enum psy_type {
 	PSY_TYPE_BATTERY,
@@ -359,6 +361,8 @@ struct battery_chg_dev {
 	struct class			battery_class;
 	struct pmic_glink_client	*client;
 	struct mutex			rw_lock;
+	int				glink_err_cnt;
+	bool				soccp_resetting;
 	struct rw_semaphore		state_sem;
 	struct completion		ack;
 	struct completion		fw_buf_ack;
@@ -371,6 +375,7 @@ struct battery_chg_dev {
 	int				curr_thermal_level;
 	int				num_thermal_levels;
 	int				shutdown_volt_mv;
+	u32				soccp_phandle;
 	atomic_t			state;
 	struct work_struct		subsys_up_work;
 	struct work_struct		usb_type_work;
@@ -592,6 +597,28 @@ static void kick_bank_probe(struct battery_chg_dev *bcdev, u32 delay_ms)
 	up_read(&bcdev->state_sem);
 }
 
+static void battery_chg_restart_soccp(struct battery_chg_dev *bcdev)
+{
+	struct rproc *rproc;
+	int rc;
+
+	rproc = rproc_get_by_phandle(bcdev->soccp_phandle);
+	if (!rproc) {
+		pr_err("Failed to get SOCCP remoteproc\n");
+		return;
+	}
+
+	rc = rproc_shutdown(rproc);
+	if (rc) {
+		pr_err("Failed to shut down SOCCP, rc=%d\n", rc);
+	} else {
+		rc = rproc_boot(rproc);
+		if (rc)
+			pr_err("Failed to boot SOCCP, rc=%d\n", rc);
+	}
+	rproc_put(rproc);
+}
+
 static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 				int len, u32 wait_time)
 {
@@ -602,6 +629,7 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	bool usb2 = bcdev->psy_list[PSY_TYPE_USB2].prop_count &&
 		    (hdr->opcode == BC_USB2_STATUS_GET ||
 		     hdr->opcode == BC_USB2_STATUS_SET);
+	bool restart = false;
 	int rc;
 
 	/* Suppressed callers must not queue behind a recovery transaction. */
@@ -645,6 +673,7 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		rc = wait_for_completion_timeout(&bcdev->ack,
 					msecs_to_jiffies(wait_time));
 		if (!rc) {
+			bcdev->glink_err_cnt++;
 			if (pst) {
 				WRITE_ONCE(pst->req_opcode, 0);
 				WRITE_ONCE(pst->probe_property, len == sizeof(*req) ?
@@ -669,6 +698,7 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 			rc = -ETIMEDOUT;
 			goto out;
 		}
+		bcdev->glink_err_cnt = 0;
 		rc = 0;
 
 		/*
@@ -685,11 +715,31 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		} else if (pst) {
 			WRITE_ONCE(bcdev->probe_backoff_ms, BC_PROBE_MIN_MS);
 		}
+	} else {
+		bcdev->glink_err_cnt++;
 	}
 out:
+	/* Failures while the link is down are the remote restarting already. */
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
+		bcdev->glink_err_cnt = 0;
+	} else if (bcdev->soccp_phandle && !bcdev->soccp_resetting &&
+		   bcdev->glink_err_cnt >= BC_GLINK_ERR_RESET_COUNT) {
+		bcdev->glink_err_cnt = 0;
+		bcdev->soccp_resetting = true;
+		restart = true;
+	}
 	if (pst)
 		WRITE_ONCE(pst->req_opcode, 0);
 	mutex_unlock(&bcdev->rw_lock);
+
+	if (restart) {
+		pr_err("%d consecutive PMIC GLINK failures, restarting SOCCP\n",
+			BC_GLINK_ERR_RESET_COUNT);
+		battery_chg_restart_soccp(bcdev);
+		mutex_lock(&bcdev->rw_lock);
+		bcdev->soccp_resetting = false;
+		mutex_unlock(&bcdev->rw_lock);
+	}
 
 	return rc;
 }
@@ -4109,6 +4159,7 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 
 	of_property_read_u32(node, "qcom,shutdown-voltage",
 				&bcdev->shutdown_volt_mv);
+	of_property_read_u32(node, "qcom,rproc_phandle", &bcdev->soccp_phandle);
 
 	bcdev->ship_mode_immediate = of_property_read_bool(node, "qcom,ship-mode-immediate");
 
@@ -4202,6 +4253,11 @@ static int battery_chg_reboot_notify(struct notifier_block *nb, unsigned long co
 	msg_notify.hdr.owner = MSG_OWNER_BC;
 	msg_notify.hdr.type = MSG_TYPE_NOTIFY;
 	msg_notify.hdr.opcode = BC_SHUTDOWN_NOTIFY;
+
+	/* Don't restart the remote while the system goes down. */
+	mutex_lock(&bcdev->rw_lock);
+	bcdev->soccp_phandle = 0;
+	mutex_unlock(&bcdev->rw_lock);
 
 	rc = battery_chg_write(bcdev, &msg_notify, sizeof(msg_notify), BC_WAIT_TIME_MS);
 	if (rc < 0)
