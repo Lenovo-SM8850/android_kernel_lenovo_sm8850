@@ -2005,7 +2005,7 @@ static int zram_qpace_comp(void *unused)
 
 	while (!kthread_should_stop()) {
 		pr_debug("waiting for comp work\n");
-		wait_for_completion(&comp_control.work_available);
+		wait_for_completion_state(&comp_control.work_available, TASK_IDLE);
 		get_qpace();
 		pr_debug("kthread: about to kick off compression\n");
 
