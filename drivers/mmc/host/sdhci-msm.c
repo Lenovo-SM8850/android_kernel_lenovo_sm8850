@@ -3411,7 +3411,7 @@ static int sdhci_msm_program_key(struct cqhci_host *cq_host,
 		return qcom_ice_evict_key(msm_host->ice, slot);
 }
 
-void sdhci_msm_ice_disable(struct sdhci_msm_host *msm_host)
+static void __maybe_unused sdhci_msm_ice_disable(struct sdhci_msm_host *msm_host)
 {
 	if (!(msm_host->mmc->caps2 & MMC_CAP2_CRYPTO))
 		return;
@@ -3440,7 +3440,7 @@ sdhci_msm_ice_suspend(struct sdhci_msm_host *msm_host)
 	return 0;
 }
 
-void sdhci_msm_ice_disable(struct sdhci_msm_host *msm_host)
+static void __maybe_unused sdhci_msm_ice_disable(struct sdhci_msm_host *msm_host)
 {
 }
 #endif /* !CONFIG_MMC_CRYPTO */
