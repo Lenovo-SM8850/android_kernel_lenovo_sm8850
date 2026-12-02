@@ -6,6 +6,7 @@
 #define pr_fmt(fmt)	"PMIC_GLINK: %s: " fmt, __func__
 
 #include <linux/debugfs.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/idr.h>
@@ -14,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/refcount.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -107,6 +109,10 @@ struct pmic_glink_dev {
  * @node:	list node to be added in client_dev_list of pmic_glink device
  * @state_cb:	callback function to notify pmic glink state in the event of
  *		a subsystem restart (SSR) or a protection domain restart (PDR)
+ * @users:	owner reference plus one per message callback in flight
+ * @drained:	completed when the last reference is dropped
+ * @removed:	set under client_lock once the client left the idr, so no
+ *		further message callback can pin it
  */
 struct pmic_glink_client {
 	struct pmic_glink_dev	*pgdev;
@@ -118,6 +124,9 @@ struct pmic_glink_client {
 	struct list_head	node;
 	void			(*state_cb)(void *priv,
 					  enum pmic_glink_state state);
+	refcount_t		users;
+	struct completion	drained;
+	bool			removed;
 };
 
 struct pmic_glink_buf {
@@ -345,6 +354,8 @@ struct pmic_glink_client *pmic_glink_register_client(struct device *dev,
 	}
 
 	mutex_init(&client->lock);
+	refcount_set(&client->users, 1);
+	init_completion(&client->drained);
 	client->id = client_data->id;
 	client->msg_cb = client_data->msg_cb;
 	client->priv = client_data->priv;
@@ -398,7 +409,16 @@ int pmic_glink_unregister_client(struct pmic_glink_client *client)
 			list_del(&client->node);
 	}
 	idr_remove(&client->pgdev->client_idr, client->id);
+	client->removed = true;
 	mutex_unlock(&client->pgdev->client_lock);
+
+	/*
+	 * Wait for a message callback that already pinned the client. No lock
+	 * is held here, so a callback may still send synchronously through
+	 * pmic_glink_write() while it drains.
+	 */
+	if (!refcount_dec_and_test(&client->users))
+		wait_for_completion(&client->drained);
 
 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
 	kfree(client->name);
@@ -417,9 +437,13 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 
 	mutex_lock(&pgdev->client_lock);
 	client = idr_find(&pgdev->client_idr, hdr->owner);
+	if (client && !client->removed)
+		refcount_inc(&client->users);
+	else
+		client = NULL;
 	mutex_unlock(&pgdev->client_lock);
 
-	if (!client || !client->msg_cb) {
+	if (!client) {
 		pr_err("No client present for %u\n", hdr->owner);
 		return;
 	}
@@ -433,6 +457,9 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 	}
 
 	client->msg_cb(client->priv, pbuf->buf, pbuf->len);
+
+	if (refcount_dec_and_test(&client->users))
+		complete(&client->drained);
 }
 
 static void pmic_glink_rx_work(struct work_struct *work)
