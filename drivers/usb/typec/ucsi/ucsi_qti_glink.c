@@ -47,9 +47,9 @@
 #define NUM_LOG_PAGES			10
 #define UCSI_WAIT_TIME_MS		5000
 
-#define ucsi_dbg(fmt, ...) \
+#define ucsi_dbg(udev, fmt, ...) \
 	do { \
-		ipc_log_string(ucsi_ipc_log, fmt, ##__VA_ARGS__); \
+		ipc_log_string(smp_load_acquire(&(udev)->ipc_log), fmt, ##__VA_ARGS__); \
 		pr_debug(fmt, ##__VA_ARGS__); \
 	} while (0)
 
@@ -136,20 +136,28 @@ struct ucsi_dev {
 	const struct ucsi_wire_protocol *protocol;
 	struct pmic_glink_client	*client;
 	struct dentry			*debugfs_dir;
+	void				*ipc_log;
 	struct completion		read_ack;
 	struct completion		write_ack;
 	struct completion		sync_write_ack;
 	struct mutex			read_lock;
 	struct mutex			write_lock;
+	/*
+	 * GLINK's client_lock or port_lock may nest state_lock. Neither
+	 * state_lock nor port_lock is held across GLINK reply waits or work drains.
+	 */
 	struct mutex			state_lock;
+	struct mutex			port_lock;
 	struct ucsi_read_buf_resp_msg	rx_buf;
 	struct ucsi_write_buf_req_msg	tx_buf;
 	u16				ucsi_version;
 	unsigned long			flags;
 	atomic_t			rx_valid;
-	struct work_struct		setup_work;
-	struct delayed_work		supplier_work;
-	struct work_struct		unregister_work;
+	struct delayed_work		state_work;
+	bool				ports_ready;
+	bool				probe_done;
+	bool				restart_pending;
+	bool				removing;
 	atomic_t			state;
 	bool				remoteproc_timestamp_en;
 	struct gpio_desc		*switch_dpmd_gpio;
@@ -162,8 +170,6 @@ struct remoteproc_ts {
 	u32	ss;
 	u32	dec;
 };
-
-static void *ucsi_ipc_log;
 
 static char *offset_to_name(unsigned int offset)
 {
@@ -220,10 +226,10 @@ static void ucsi_log(struct ucsi_dev *udev, const char *prefix,
 
 	if (udev->remoteproc_timestamp_en) {
 		get_remoteproc_timestamp(&ts);
-		ucsi_dbg("%s %s %s (%02u:%02u:%02u.%06u)\n", prefix, offset_to_name(offset),
-				str, ts.hh, ts.mm, ts.ss, ts.dec);
+		ucsi_dbg(udev, "%s %s %s (%02u:%02u:%02u.%06u)\n",
+			prefix, offset_to_name(offset), str, ts.hh, ts.mm, ts.ss, ts.dec);
 	} else {
-		ucsi_dbg("%s %s %s\n", prefix, offset_to_name(offset), str);
+		ucsi_dbg(udev, "%s %s %s\n", prefix, offset_to_name(offset), str);
 	}
 }
 
@@ -249,6 +255,21 @@ static size_t ucsi_get_max_len(struct ucsi_dev *udev, bool tx)
 	}
 
 	return max_len;
+}
+
+/*
+ * The RX path sets the secondary port mode inline, so the mux sees modes in
+ * the order the notifications arrived. port_lock keeps the connectors alive
+ * meanwhile and is never held while waiting for a GLINK reply.
+ */
+static void ucsi_qti_set_port_mode(struct ucsi_dev *udev, int mode)
+{
+	mutex_lock(&udev->port_lock);
+	if (udev->ports_ready && atomic_read(&udev->state) == PMIC_GLINK_STATE_UP &&
+	    udev->ucsi->connector &&
+	    udev->ucsi->cap.num_connectors >= 2)
+		typec_set_mode(udev->ucsi->connector[1].port, mode);
+	mutex_unlock(&udev->port_lock);
 }
 
 static int handle_ucsi_read_ack(struct ucsi_dev *udev, void *data, size_t len)
@@ -381,12 +402,10 @@ static int handle_ucsi_read_ack(struct ucsi_dev *udev, void *data, size_t len)
 		gpio_value = gpiod_get_value_cansleep(udev->switch_dpmd_gpio);
 		cc_port_num_2 = connector;
 		cc_port_num = cc_port_num_1 | cc_port_num_2;
-		if (udev->ucsi && udev->ucsi->connector &&
-		    udev->ucsi->cap.num_connectors >= 2 && connector == 2 && partner_type == UCSI_CONSTAT_PARTNER_TYPE_AUDIO)
-			typec_set_mode(udev->ucsi->connector[1].port, TYPEC_MODE_AUDIO);
-		else if (udev->ucsi && udev->ucsi->connector &&
-			 udev->ucsi->cap.num_connectors >= 2 && connector == 2 && change && !flags)
-			typec_set_mode(udev->ucsi->connector[1].port, TYPEC_STATE_SAFE);
+		if (connector == 2 && partner_type == UCSI_CONSTAT_PARTNER_TYPE_AUDIO)
+			ucsi_qti_set_port_mode(udev, TYPEC_MODE_AUDIO);
+		else if (connector == 2 && change && !flags)
+			ucsi_qti_set_port_mode(udev, TYPEC_STATE_SAFE);
 		if (val[udev->protocol->connector_offset] >= 2)
 			pr_info("[LENOVO_UCSI] port_num = %d, change = 0x%04X, flag = 0x%04X, partner_type = %d, usb = %d, opmode = %d, dev_type = %d, c1_data = %d, c2_data = %d, gpio = %d\n",
 				connector, change, flags, partner_type, partner_usb,
@@ -443,16 +462,16 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
 		return -EINVAL;
 	}
 
-	mutex_lock(&udev->state_lock);
+	mutex_lock(&udev->port_lock);
 	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
 		pr_err("glink state is down\n");
-		mutex_unlock(&udev->state_lock);
+		mutex_unlock(&udev->port_lock);
 		return -ENOTCONN;
 	}
 
 	if (!udev->ucsi) {
 		pr_err("ucsi is NULL\n");
-		mutex_unlock(&udev->state_lock);
+		mutex_unlock(&udev->port_lock);
 		return -ENODEV;
 	}
 
@@ -460,6 +479,7 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
 	cci = msg_ptr->notification;
 	ucsi_log(udev, "notify:", UCSI_CCI, (u8 *)&cci, sizeof(cci));
 
+	/* In-flight commands can still complete after the port gate closes. */
 	if (test_bit(CMD_PENDING, &udev->flags) &&
 		cci & (UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE)) {
 		pr_debug("received ack\n");
@@ -471,6 +491,9 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
 		cc_port_num_1 = con_num;
 		cc_port_num = cc_port_num_1 | cc_port_num_2;
 	}
+	if (!udev->ports_ready)
+		goto unlock;
+
 	pr_debug("con_num: %u num_connectors: %u\n", con_num,
 		udev->ucsi->cap.num_connectors);
 
@@ -480,7 +503,8 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
 		if (con && con->ucsi)
 			ucsi_connector_change(udev->ucsi, con_num);
 	}
-	mutex_unlock(&udev->state_lock);
+unlock:
+	mutex_unlock(&udev->port_lock);
 
 	return 0;
 }
@@ -493,11 +517,11 @@ static int ucsi_callback(void *priv, void *data, size_t len)
 
 	if (udev->remoteproc_timestamp_en) {
 		get_remoteproc_timestamp(&ts);
-		ucsi_dbg("owner: %u type: %u opcode: %u len:%zu (%02u:%02u:%02u.%06u)\n",
+		ucsi_dbg(udev, "owner: %u type: %u opcode: %u len:%zu (%02u:%02u:%02u.%06u)\n",
 			hdr->owner, hdr->type, hdr->opcode, len, ts.hh, ts.mm,
 			ts.ss, ts.dec);
 	} else {
-		ucsi_dbg("owner: %u type: %u opcode: %u len:%zu\n", hdr->owner,
+		ucsi_dbg(udev, "owner: %u type: %u opcode: %u len:%zu\n", hdr->owner,
 			hdr->type, hdr->opcode, len);
 	}
 
@@ -737,17 +761,16 @@ static int ucsi_dual_port_suppliers_ready(struct ucsi_dev *udev)
 	return 0;
 }
 
-static int ucsi_setup(struct ucsi_dev *udev)
+/* Probe owns setup until it enables state_work. */
+static int ucsi_setup(struct ucsi_dev *udev, bool *supplier_deferred)
 {
+	struct ucsi *ucsi;
 	int rc;
 
 	rc = ucsi_dual_port_suppliers_ready(udev);
-	if (rc == -EPROBE_DEFER) {
-		if (atomic_read(&udev->state) == PMIC_GLINK_STATE_UP)
-			queue_delayed_work(system_long_wq, &udev->supplier_work,
-					   msecs_to_jiffies(1000));
+	*supplier_deferred = rc == -EPROBE_DEFER;
+	if (*supplier_deferred)
 		return 0;
-	}
 	if (rc)
 		return rc;
 
@@ -756,71 +779,97 @@ static int ucsi_setup(struct ucsi_dev *udev)
 		return -EINVAL;
 	}
 
-	mutex_lock(&udev->state_lock);
-	if (udev->protocol == &lenovo_dual_port_v2 && udev->ucsi) {
-		mutex_unlock(&udev->state_lock);
-		return 0;
-	}
 	if (udev->protocol == &lenovo_dual_port_v2 &&
-	    atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
-		mutex_unlock(&udev->state_lock);
+	    atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
 		return -ENOTCONN;
-	}
-	udev->ucsi = ucsi_create(udev->dev, &ucsi_qti_ops);
-	if (IS_ERR(udev->ucsi)) {
-		rc = PTR_ERR(udev->ucsi);
+
+	ucsi = ucsi_create(udev->dev, &ucsi_qti_ops);
+	if (IS_ERR(ucsi)) {
+		rc = PTR_ERR(ucsi);
 		dev_err(udev->dev, "ucsi_create failed rc=%d\n", rc);
-		udev->ucsi = NULL;
-		mutex_unlock(&udev->state_lock);
 		return rc;
 	}
 
-	ucsi_set_drvdata(udev->ucsi, udev);
+	ucsi_set_drvdata(ucsi, udev);
+	mutex_lock(&udev->port_lock);
+	udev->ucsi = ucsi;
+	mutex_unlock(&udev->port_lock);
 
-	rc = ucsi_register(udev->ucsi);
+	rc = ucsi_register(ucsi);
 	if (rc) {
 		dev_err(udev->dev, "ucsi_register failed rc=%d\n", rc);
-		ucsi_destroy(udev->ucsi);
+		mutex_lock(&udev->port_lock);
 		udev->ucsi = NULL;
-		mutex_unlock(&udev->state_lock);
+		mutex_unlock(&udev->port_lock);
+		ucsi_destroy(ucsi);
 		return rc;
 	}
 
+	mutex_lock(&udev->port_lock);
+	mutex_lock(&udev->state_lock);
+	udev->ports_ready = !udev->removing;
 	mutex_unlock(&udev->state_lock);
+	mutex_unlock(&udev->port_lock);
 	return 0;
 }
 
-static void ucsi_qti_supplier_work(struct work_struct *work)
+static void ucsi_qti_unregister(struct ucsi_dev *udev)
+{
+	struct ucsi *ucsi;
+
+	mutex_lock(&udev->port_lock);
+	ucsi = udev->ucsi;
+	udev->ports_ready = false;
+	mutex_unlock(&udev->port_lock);
+
+	if (!ucsi)
+		return;
+
+	/* Keep command completions available while the core drains its work. */
+	ucsi_unregister(ucsi);
+	mutex_lock(&udev->port_lock);
+	udev->ucsi = NULL;
+	mutex_unlock(&udev->port_lock);
+	ucsi_destroy(ucsi);
+}
+
+static void ucsi_qti_state_work(struct work_struct *work)
 {
 	struct ucsi_dev *udev = container_of(to_delayed_work(work),
-					   struct ucsi_dev, supplier_work);
-
-	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_UP && !udev->ucsi)
-		ucsi_setup(udev);
-}
-
-static void ucsi_qti_setup_work(struct work_struct *work)
-{
-	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
-			setup_work);
-
-	ucsi_setup(udev);
-}
-
-static void ucsi_qti_unregister_work(struct work_struct *work)
-{
-	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
-			unregister_work);
-
-	if (!udev->ucsi) {
-		dev_dbg(udev->dev, "ucsi is NULL\n");
-		return;
-	}
+					   struct ucsi_dev, state_work);
+	enum pmic_glink_state state;
+	bool supplier_deferred;
+	bool restart;
 
 	mutex_lock(&udev->state_lock);
-	ucsi_unregister(udev->ucsi);
-	ucsi_destroy(udev->ucsi);
-	udev->ucsi = NULL;
+	if (udev->removing) {
+		mutex_unlock(&udev->state_lock);
+		return;
+	}
+	state = atomic_read(&udev->state);
+	/* A DOWN that UP followed before this run still restarted the PPM. */
+	restart = udev->restart_pending;
+	udev->restart_pending = false;
+	mutex_unlock(&udev->state_lock);
+
+	if (state == PMIC_GLINK_STATE_DOWN || restart) {
+		if (udev->ucsi)
+			ucsi_qti_unregister(udev);
+		else
+			dev_dbg(udev->dev, "ucsi is NULL\n");
+		if (state == PMIC_GLINK_STATE_DOWN)
+			return;
+	}
+
+	ucsi_setup(udev, &supplier_deferred);
+	if (!supplier_deferred)
+		return;
+
+	/* A supplier retry must leave any immediate state work queued. */
+	mutex_lock(&udev->state_lock);
+	if (!udev->removing && atomic_read(&udev->state) == PMIC_GLINK_STATE_UP)
+		queue_delayed_work(system_long_wq, &udev->state_work,
+				   msecs_to_jiffies(1000));
 	mutex_unlock(&udev->state_lock);
 }
 
@@ -830,23 +879,16 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
 
 	dev_dbg(udev->dev, "state: %d\n", state);
 
+	/* GLINK holds client_lock, which RX needs to deliver replies. */
 	mutex_lock(&udev->state_lock);
-	atomic_set(&udev->state, state);
-	mutex_unlock(&udev->state_lock);
-
-	switch (state) {
-	case PMIC_GLINK_STATE_DOWN:
-		cancel_work_sync(&udev->setup_work);
-		cancel_delayed_work_sync(&udev->supplier_work);
-		schedule_work(&udev->unregister_work);
-		break;
-	case PMIC_GLINK_STATE_UP:
-		cancel_work_sync(&udev->unregister_work);
-		schedule_work(&udev->setup_work);
-		break;
-	default:
-		break;
+	if (!udev->removing) {
+		atomic_set(&udev->state, state);
+		if (state == PMIC_GLINK_STATE_DOWN)
+			udev->restart_pending = true;
+		if (udev->probe_done)
+			mod_delayed_work(system_long_wq, &udev->state_work, 0);
 	}
+	mutex_unlock(&udev->state_lock);
 }
 
 static void ucsi_qti_release_audio_gpio(void *data)
@@ -884,11 +926,28 @@ static int ucsi_qti_init_gpios(struct device *dev, struct ucsi_dev *udev)
 				      udev->analog_audio_gpio);
 }
 
+static void ucsi_qti_teardown(struct ucsi_dev *udev, bool glink_down)
+{
+	mutex_lock(&udev->port_lock);
+	mutex_lock(&udev->state_lock);
+	udev->removing = true;
+	udev->ports_ready = false;
+	if (glink_down)
+		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+	mutex_unlock(&udev->state_lock);
+	mutex_unlock(&udev->port_lock);
+
+	cancel_delayed_work_sync(&udev->state_work);
+	ucsi_qti_unregister(udev);
+}
+
 static int ucsi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct pmic_glink_client_data client_data;
 	struct ucsi_dev *udev;
+	bool supplier_deferred;
+	void *ipc_log;
 	u16 version = 0;
 	int rc;
 
@@ -896,6 +955,7 @@ static int ucsi_probe(struct platform_device *pdev)
 	if (!udev)
 		return -ENOMEM;
 
+	udev->dev = dev;
 	udev->protocol = device_get_match_data(dev);
 	if (udev->protocol) {
 		rc = ucsi_qti_init_gpios(dev, udev);
@@ -903,9 +963,8 @@ static int ucsi_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, rc, "dual-port GPIO setup failed\n");
 	}
 
-	INIT_WORK(&udev->setup_work, ucsi_qti_setup_work);
-	INIT_DELAYED_WORK(&udev->supplier_work, ucsi_qti_supplier_work);
-	INIT_WORK(&udev->unregister_work, ucsi_qti_unregister_work);
+	INIT_DELAYED_WORK(&udev->state_work, ucsi_qti_state_work);
+	mutex_init(&udev->port_lock);
 	mutex_init(&udev->read_lock);
 	mutex_init(&udev->write_lock);
 	mutex_init(&udev->state_lock);
@@ -933,12 +992,14 @@ static int ucsi_probe(struct platform_device *pdev)
 	rc = ucsi_qti_read(udev, UCSI_VERSION, &version, sizeof(version));
 	if (rc < 0)  {
 		dev_err(dev, "Error reading version rc=%d\n", rc);
+		ucsi_qti_teardown(udev, false);
 		pmic_glink_unregister_client(udev->client);
 		return rc;
 	}
 
 	if (version == 0 || version > UCSI_VERSION_2_1) {
 		dev_err(dev, "UCSI version %x not supported\n", version);
+		ucsi_qti_teardown(udev, false);
 		pmic_glink_unregister_client(udev->client);
 		return -ENODEV;
 	}
@@ -947,10 +1008,10 @@ static int ucsi_probe(struct platform_device *pdev)
 	udev->ucsi_version = version;
 
 	platform_set_drvdata(pdev, udev);
-	udev->dev = dev;
 
-	ucsi_ipc_log = ipc_log_context_create(NUM_LOG_PAGES, "ucsi", 0);
-	if (!ucsi_ipc_log)
+	ipc_log = ipc_log_context_create(NUM_LOG_PAGES, "ucsi", 0);
+	smp_store_release(&udev->ipc_log, ipc_log);
+	if (!ipc_log)
 		dev_warn(dev, "Error in creating ipc_log_context\n");
 
 	udev->debugfs_dir = debugfs_create_dir("ucsi_glink", NULL);
@@ -964,15 +1025,26 @@ static int ucsi_probe(struct platform_device *pdev)
 				&udev->remoteproc_timestamp_en);
 	}
 
-	rc = ucsi_setup(udev);
+	rc = ucsi_setup(udev, &supplier_deferred);
 	if (rc) {
 		debugfs_remove_recursive(udev->debugfs_dir);
-		ipc_log_context_destroy(ucsi_ipc_log);
-		ucsi_ipc_log = NULL;
+		ucsi_qti_teardown(udev, false);
 		pmic_glink_unregister_client(udev->client);
+		ipc_log_context_destroy(udev->ipc_log);
+		return rc;
 	}
 
-	return rc;
+	mutex_lock(&udev->state_lock);
+	udev->probe_done = true;
+	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN ||
+	    udev->restart_pending)
+		queue_delayed_work(system_long_wq, &udev->state_work, 0);
+	else if (supplier_deferred)
+		queue_delayed_work(system_long_wq, &udev->state_work,
+				   msecs_to_jiffies(1000));
+	mutex_unlock(&udev->state_lock);
+
+	return 0;
 }
 
 static void ucsi_remove(struct platform_device *pdev)
@@ -982,25 +1054,15 @@ static void ucsi_remove(struct platform_device *pdev)
 	int rc;
 
 	debugfs_remove_recursive(udev->debugfs_dir);
-	if (udev->protocol == &lenovo_dual_port_v2)
-		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
-	cancel_work_sync(&udev->setup_work);
-	if (udev->protocol == &lenovo_dual_port_v2)
-		cancel_delayed_work_sync(&udev->supplier_work);
-	if (!cancel_work_sync(&udev->unregister_work)) {
-		if (udev->protocol != &lenovo_dual_port_v2 || udev->ucsi) {
-			ucsi_unregister(udev->ucsi);
-			ucsi_destroy(udev->ucsi);
-		}
-	}
+	/* The GLINK client stays registered until the UCSI teardown is done. */
+	ucsi_qti_teardown(udev, udev->protocol == &lenovo_dual_port_v2);
 
 	rc = pmic_glink_unregister_client(udev->client);
 	if (rc < 0)
 		dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n",
 			rc);
 
-	ipc_log_context_destroy(ucsi_ipc_log);
-	ucsi_ipc_log = NULL;
+	ipc_log_context_destroy(udev->ipc_log);
 }
 
 static const struct of_device_id ucsi_match_table[] = {
