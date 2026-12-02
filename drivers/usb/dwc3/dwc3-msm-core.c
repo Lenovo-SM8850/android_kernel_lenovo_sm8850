@@ -6428,13 +6428,6 @@ static void dwc3_msm_debug_init(struct dwc3_msm *mdwc)
 	if (!mdwc->dwc_dma_ipc_log_ctxt)
 		dev_err(mdwc->dev, "Error getting ipc_log_ctxt for ep_events\n");
 
-	snprintf(ipc_log_ctx_name, sizeof(ipc_log_ctx_name),
-				"%s.trace", dev_name(mdwc->dev));
-	dwc_trace_ipc_log_ctxt = ipc_log_context_create(3 * NUM_LOG_PAGES,
-					ipc_log_ctx_name, 0);
-	if (!dwc_trace_ipc_log_ctxt)
-		dev_err(mdwc->dev, "Error getting trace_ipc_log_ctxt for ep_events\n");
-
 	mdwc->dbg_dir = debugfs_create_dir(dev_name(mdwc->dev), NULL);
 	if (!mdwc->dbg_dir)
 		return;
@@ -6449,6 +6442,52 @@ static void dwc3_msm_debug_exit(struct dwc3_msm *mdwc)
 	ipc_log_context_destroy(mdwc->dwc_ipc_log_ctxt);
 	ipc_log_context_destroy(mdwc->dwc_dma_ipc_log_ctxt);
 	debugfs_remove_recursive(mdwc->dbg_dir);
+}
+
+/*
+ * The trace IPC log context and the diag_dload IMEM mapping are module-wide:
+ * the kretprobes, the dwc3 core trace hooks and every instance read them, so
+ * a probe sets up whichever is still missing and only module exit releases
+ * them.
+ */
+static DEFINE_MUTEX(dwc3_msm_shared_lock);
+
+static void dwc3_msm_shared_init(struct dwc3_msm *mdwc)
+{
+	struct device_node *diag_node;
+	char ipc_log_ctx_name[40];
+
+	mutex_lock(&dwc3_msm_shared_lock);
+	if (!dwc_trace_ipc_log_ctxt) {
+		snprintf(ipc_log_ctx_name, sizeof(ipc_log_ctx_name),
+					"%s.trace", dev_name(mdwc->dev));
+		dwc_trace_ipc_log_ctxt = ipc_log_context_create(3 * NUM_LOG_PAGES,
+						ipc_log_ctx_name, 0);
+		if (!dwc_trace_ipc_log_ctxt)
+			dev_err(mdwc->dev, "Error getting trace_ipc_log_ctxt for ep_events\n");
+	}
+
+	if (!diag_dload) {
+		diag_node = of_find_compatible_node(NULL, NULL, "qcom,msm-imem-diag-dload");
+		if (!diag_node)
+			pr_warn("diag: failed to find diag_dload imem node\n");
+
+		diag_dload = diag_node ? of_iomap(diag_node, 0) : NULL;
+		of_node_put(diag_node);
+	}
+	mutex_unlock(&dwc3_msm_shared_lock);
+}
+
+static void dwc3_msm_shared_exit(void)
+{
+	if (diag_dload) {
+		iounmap(diag_dload);
+		diag_dload = NULL;
+	}
+	if (dwc_trace_ipc_log_ctxt) {
+		ipc_log_context_destroy(dwc_trace_ipc_log_ctxt);
+		dwc_trace_ipc_log_ctxt = NULL;
+	}
 }
 
 static void dwc3_host_complete(struct device *dev);
@@ -6785,7 +6824,7 @@ icc_err:
 
 static int dwc3_msm_parse_params(struct platform_device *pdev, struct device_node *node)
 {
-	struct device_node *diag_node, *wcd_node;
+	struct device_node *wcd_node;
 	struct dwc3_msm	*mdwc = platform_get_drvdata(pdev);
 	struct device	*dev = mdwc->dev;
 	struct resource *res;
@@ -7003,12 +7042,7 @@ static int dwc3_msm_parse_params(struct platform_device *pdev, struct device_nod
 		mdwc->pm_qos_latency = 0;
 	}
 
-	diag_node = of_find_compatible_node(NULL, NULL, "qcom,msm-imem-diag-dload");
-	if (!diag_node)
-		pr_warn("diag: failed to find diag_dload imem node\n");
-
-	diag_dload  = diag_node ? of_iomap(diag_node, 0) : NULL;
-	of_node_put(diag_node);
+	dwc3_msm_shared_init(mdwc);
 
 	wcd_node = of_parse_phandle(node, "qcom,wcd_usbss", 0);
 	if (of_device_is_available(wcd_node))
@@ -7174,7 +7208,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	mdwc->dwc3_wq = alloc_ordered_workqueue("dwc3_wq", 0);
 	if (!mdwc->dwc3_wq) {
 		pr_err("%s: Unable to create workqueue dwc3_wq\n", __func__);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_debug;
 	}
 
 	/*
@@ -7186,7 +7221,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	mdwc->sm_usb_wq = alloc_ordered_workqueue("k_sm_usb", WQ_FREEZABLE);
 	if (!mdwc->sm_usb_wq) {
 		destroy_workqueue(mdwc->dwc3_wq);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_debug;
 	}
 
 	ret = dwc3_msm_parse_params(pdev, node);
@@ -7287,16 +7323,11 @@ put_dwc3:
 err:
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
-	if (diag_dload) {
-		iounmap(diag_dload);
-		diag_dload = NULL;
-	}
 	destroy_workqueue(mdwc->sm_usb_wq);
 	destroy_workqueue(mdwc->dwc3_wq);
 	usb_put_redriver(mdwc->redriver);
+err_debug:
 	dwc3_msm_debug_exit(mdwc);
-	ipc_log_context_destroy(dwc_trace_ipc_log_ctxt);
-	dwc_trace_ipc_log_ctxt = NULL;
 put_pd:
 	dwc3_msm_modeled_domain_detach(mdwc);
 	return ret;
@@ -7319,10 +7350,6 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int i, ret_pm;
 
-	if (diag_dload) {
-		iounmap(diag_dload);
-		diag_dload = NULL;
-	}
 	usb_role_switch_unregister(mdwc->role_switch);
 
 	if (mdwc->dpdm_nb.notifier_call) {
@@ -8736,5 +8763,6 @@ static void __exit dwc3_msm_exit(void)
 {
 	platform_driver_unregister(&dwc3_msm_driver);
 	dwc3_msm_kretprobe_exit();
+	dwc3_msm_shared_exit();
 }
 module_exit(dwc3_msm_exit);
