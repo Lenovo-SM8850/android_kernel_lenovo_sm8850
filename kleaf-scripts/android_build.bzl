@@ -112,6 +112,9 @@ def define_single_android_build(
         """.format(mod_list = " ".join(modules)),
     )
 
+    # The msm tree rebuilds or leaves out every unprotected GKI module.
+    unprotected_kos = [module.split("/")[-1] for module in get_unprotected_vendor_modules_list(stem)]
+
     hermetic_genrule(
         name = "{}_system_dlkm_modules_load_filtered".format(stem),
         srcs = [
@@ -125,6 +128,9 @@ def define_single_android_build(
               */system_dlkm.modules.load)
                 while IFS= read -r module; do
                   module_name="$${{module##*/}}"
+                  case " {unprotected_kos} " in
+                    *" $$module_name "*) continue ;;
+                  esac
                   if ! grep -qxF "$$module_name" "$(location :{stem}_vendor_dlkm_modules_list_generated)"; then
                     echo "$$module"
                   fi
@@ -132,7 +138,7 @@ def define_single_android_build(
                 ;;
             esac
           done > "$@"
-        """.format(stem = stem),
+        """.format(stem = stem, unprotected_kos = " ".join(unprotected_kos)),
     )
 
     if dtb_target:
@@ -380,15 +386,17 @@ def define_single_android_build(
 
     # pkg_files rejects two sources landing on the same file in the flat dist
     # dir, which copy_to_dist_dir used to allow. Drop the GKI copy of every
-    # module the msm tree rebuilds, keeping the msm one as before.
-    msm_module_kos = {"{}.ko".format(module.split("/")[-1]): None for module in modules}
+    # module the msm tree rebuilds, keeping the msm one as before, and of every
+    # unprotected module.
+    replaced_kos = {"{}.ko".format(module.split("/")[-1]): None for module in modules}
+    replaced_kos.update({ko: None for ko in unprotected_kos})
 
     # ":msm_kernel_build" is a label_flag and has no per module targets to
     # exclude, so refer to the kernel build it points at.
     gki_kernel_build = "//common:kernel_aarch64" if base_kernel == ":msm_kernel_build" else base_kernel
     gki_module_excludes = get_gki_modules_list(
         "arm64",
-        map_each = lambda gki_module: "{}/{}".format(gki_kernel_build, gki_module) if gki_module.split("/")[-1] in msm_module_kos else None,
+        map_each = lambda gki_module: "{}/{}".format(gki_kernel_build, gki_module) if gki_module.split("/")[-1] in replaced_kos else None,
     )
 
     # The GKI kernel_build no longer declares per-output targets; pick the file.
