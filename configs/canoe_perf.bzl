@@ -76,7 +76,6 @@ canoe_perf_config = {
     "CONFIG_GUNYAH_TRACE": "m",
     "CONFIG_HVC_GUNYAH": "m",
     "CONFIG_HVC_GUNYAH_CONSOLE": "n",
-    "CONFIG_HWMON": "m",
     "CONFIG_HWSPINLOCK_QCOM": "m",
     "CONFIG_I2C_MSM_GENI": "m",
     "CONFIG_I2C_QCOM_GENI": "m",
