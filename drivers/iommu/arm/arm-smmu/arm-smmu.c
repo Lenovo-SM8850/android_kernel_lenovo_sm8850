@@ -2516,8 +2516,11 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
 		return 0;
 
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);
-	if (ret)
+	if (ret) {
+		if (gather)
+			iommu_iotlb_gather_add_range(gather, iova, ret);
 		trace_unmap_pages(smmu_domain, iova, pgsize, pgcount);
+	}
 
 	return ret;
 }
