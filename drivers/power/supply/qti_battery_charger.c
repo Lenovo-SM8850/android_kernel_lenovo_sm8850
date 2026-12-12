@@ -2077,6 +2077,17 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 	int prop_id, rc;
 
+	/*
+	 * The power supply core asks every supply whether it powers the whole
+	 * system or one device. This battery powers the system, and the
+	 * firmware has no property for it, so answer here instead of logging
+	 * an error each time.
+	 */
+	if (prop == POWER_SUPPLY_PROP_SCOPE) {
+		pval->intval = POWER_SUPPLY_SCOPE_SYSTEM;
+		return 0;
+	}
+
 	pval->intval = -ENODATA;
 
 	/*
