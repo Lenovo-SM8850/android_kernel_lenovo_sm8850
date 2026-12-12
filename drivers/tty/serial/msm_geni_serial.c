@@ -3340,9 +3340,9 @@ static void msm_geni_serial_start_tx(struct uart_port *uport)
 			msm_port->uart_kpi_tx[msm_port->kpi_idx].xfer_req_sw.time_stamp =
 									sched_clock();
 		}
-		if (msm_geni_serial_prep_dma_tx(uport) == -EPERM) {
-			UART_LOG_DBG(msm_port->ipc_log_tx, uport->dev, "%s: tx_en=0,\n",
-				     __func__);
+		if (msm_geni_serial_prep_dma_tx(uport)) {
+			UART_LOG_DBG(msm_port->ipc_log_tx, uport->dev,
+				     "%s: prep_dma_tx skipped/failed\n", __func__);
 			goto exit_start_tx;
 		}
 	} else if (msm_port->xfer_mode == GENI_GPI_DMA) {
@@ -4176,16 +4176,15 @@ static int msm_geni_serial_handle_dma_tx(struct uart_port *uport)
 
 	msm_port->xmit_size = 0;
 
-	if (!kfifo_is_empty(&tport->xmit_fifo))
-		msm_geni_serial_prep_dma_tx(uport);
-	else {
+	if (kfifo_is_empty(&tport->xmit_fifo) ||
+	    msm_geni_serial_prep_dma_tx(uport)) {
 		/*
-		 * This will balance out the power vote put in during start_tx
-		 * allowing the device to suspend.
+		 * Balance out the power vote put in during start_tx if no
+		 * further DMA transfer was queued (empty fifo, flush, or error).
 		 */
 		if (!uart_console(uport)) {
 			UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev,
-				"%s.Tx sent out, Power off\n", __func__);
+				"%s.Tx sent out/aborted, Power off\n", __func__);
 			msm_geni_serial_power_off(uport);
 		}
 		uart_write_wakeup(uport);
