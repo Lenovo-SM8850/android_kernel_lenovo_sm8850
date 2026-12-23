@@ -352,6 +352,7 @@ struct battery_chg_protocol {
 	int (*create_battery_group)(struct battery_chg_dev *bcdev);
 	int (*create_usb_group)(struct battery_chg_dev *bcdev);
 	bool dual_port;
+	bool discharge_positive;
 	const struct lenovo_usb_thermal_policy *usb_thermal;
 };
 
@@ -2116,6 +2117,11 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
 		   (bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100))
 			pval->intval = bcdev->fake_soc;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		pval->intval = bcdev->protocol->discharge_positive ?
+			-pst->prop[prop_id] : pst->prop[prop_id];
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		pval->intval = DIV_ROUND_CLOSEST((int)pst->prop[prop_id], 10);
@@ -5003,6 +5009,7 @@ static const struct lenovo_usb_thermal_policy lenovo_usb_thermal = {
 };
 
 static const struct battery_chg_protocol lenovo_dual_bank_v1 = {
+	.discharge_positive = true,
 	.banks = {
 		[PSY_TYPE_BATTERY] = {
 			.map = battery_prop_map, .prop_count = BATT_PROP_MAX,
@@ -5031,6 +5038,7 @@ static const struct battery_chg_protocol lenovo_dual_bank_v1 = {
 
 /* USB2 uses distinct opcodes while battery_id remains zero. */
 static const struct battery_chg_protocol lenovo_dual_usb_v1 = {
+	.discharge_positive = true,
 	.banks = {
 		[PSY_TYPE_BATTERY] = {
 			.map = battery_prop_map, .prop_count = BATT_PROP_MAX,
