@@ -224,6 +224,7 @@ filegroup(
         "//common:arch/arm64/kvm/hyp/include/nvhe/pkvm.h",
         "//common:arch/arm64/kvm/hyp/include/nvhe/refcount.h",
         "//common:arch/arm64/kvm/hyp/include/nvhe/serial.h",
+        "//common:drivers/android/binder/rust_binder.h",
         "//common:drivers/android/binder_alloc.h",
         "//common:drivers/android/binder_internal.h",
         "//common:drivers/android/binder_trace.h",

@@ -12,6 +12,8 @@
 #include "trace.h"
 #include "drivers/android/binder_internal.h"
 #include "drivers/android/binder_trace.h"
+#include "drivers/android/binder/rust_binder.h"
+#include <trace/hooks/rust_binder.h>
 
 static void create_freq_to_cost_pd(struct em_perf_domain *pd)
 {
@@ -1198,6 +1200,30 @@ walt_select_task_rq_fair(void *unused, struct task_struct *p, int prev_cpu,
 	update_instruction_data(SELECT_TASK_RQ_FAIR);
 }
 
+static void walt_binder_update_low_latency(struct task_struct *caller,
+				struct task_struct *task)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(task);
+
+	if (task && ((task_in_related_thread_group(caller) &&
+			task->group_leader->prio < MAX_RT_PRIO) ||
+			(walt_get_mvp_task_prio(caller) == WALT_LL_MVP) ||
+			(caller->group_leader->prio < MAX_RT_PRIO &&
+			task_in_related_thread_group(task))))
+		wts->low_latency |= WALT_LOW_LATENCY_BINDER_BIT;
+	else
+		/*
+		 * Clear low_latency flag if criterion above is not met, this
+		 * will handle usecase where for a binder thread WALT_LOW_LATENCY_BINDER_BIT
+		 * is set by one task and before WALT clears this flag after timer expiry
+		 * some other task tries to use same binder thread.
+		 *
+		 * The only gets cleared when binder transaction is initiated
+		 * and the above condition to set flags is not satisfied.
+		 */
+		wts->low_latency &= ~WALT_LOW_LATENCY_BINDER_BIT;
+}
+
 static void binder_set_priority_hook(void *data,
 				struct binder_transaction *bndrtrans, struct task_struct *task)
 {
@@ -1221,23 +1247,7 @@ static void binder_set_priority_hook(void *data,
 	if (current == task)
 		goto out;
 
-	if (task && ((task_in_related_thread_group(current) &&
-			task->group_leader->prio < MAX_RT_PRIO) ||
-			(walt_get_mvp_task_prio(current) == WALT_LL_MVP) ||
-			(current->group_leader->prio < MAX_RT_PRIO &&
-			task_in_related_thread_group(task))))
-		wts->low_latency |= WALT_LOW_LATENCY_BINDER_BIT;
-	else
-		/*
-		 * Clear low_latency flag if criterion above is not met, this
-		 * will handle usecase where for a binder thread WALT_LOW_LATENCY_BINDER_BIT
-		 * is set by one task and before WALT clears this flag after timer expiry
-		 * some other task tries to use same binder thread.
-		 *
-		 * The only gets cleared when binder transaction is initiated
-		 * and the above condition to set flags is not satisfied.
-		 */
-		wts->low_latency &= ~WALT_LOW_LATENCY_BINDER_BIT;
+	walt_binder_update_low_latency(current, task);
 out:
 	update_instruction_data(BINDER_RESTORE_PRIORITY_HOOK);
 }
@@ -1256,6 +1266,75 @@ static void binder_restore_priority_hook(void *data,
 	get_entry_instr(BINDER_RESTORE_PRIORITY_HOOK);
 	if (bndrtrans && wts->boost == TASK_BOOST_STRICT_MAX)
 		wts->boost = bndrtrans->android_vendor_data1;
+	update_instruction_data(BINDER_RESTORE_PRIORITY_HOOK);
+}
+
+static void rust_binder_set_priority_hook(void *data, rust_binder_transaction t,
+				struct task_struct *task)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(task);
+	struct walt_task_struct *caller_wts;
+	struct task_struct *caller = current;
+	bool oneway = rust_binder_transaction_flags(t) & TF_ONE_WAY;
+
+	if (unlikely(walt_disabled))
+		return;
+
+	if (walt_quiet_state)
+		return;
+
+	get_entry_instr(BINDER_SET_PRIORITY_HOOK);
+	rcu_read_lock();
+	/*
+	 * A thread that takes the transaction itself, such as for a nested call
+	 * back into a waiting thread, runs this hook instead of the caller.
+	 */
+	if (current == task) {
+		if (oneway)
+			goto out;
+
+		caller = rust_binder_thread_task(rust_binder_transaction_from_thread(t));
+		if (!caller)
+			goto out;
+	}
+
+	caller_wts = (struct walt_task_struct *)android_task_vendor_data(caller);
+	if (!oneway) {
+		bool boost = caller_wts->boost == TASK_BOOST_STRICT_MAX;
+
+		/* Count unboosted nested calls too, each one is restored once. */
+		if ((boost || wts->binder_boost_depth) && wts->binder_boost_depth < U8_MAX) {
+			if (!wts->binder_boost_depth)
+				wts->binder_saved_boost = wts->boost;
+			wts->binder_boost_depth++;
+		}
+		if (boost)
+			wts->boost = TASK_BOOST_STRICT_MAX;
+	}
+
+	walt_binder_update_low_latency(caller, task);
+out:
+	rcu_read_unlock();
+	update_instruction_data(BINDER_SET_PRIORITY_HOOK);
+}
+
+/*
+ * This runs for every reply and whenever a looper goes idle. Do not leave it
+ * early in quiet state, or the boost sticks.
+ */
+static void rust_binder_restore_priority_hook(void *data, struct task_struct *task)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(task);
+
+	if (unlikely(walt_disabled))
+		return;
+
+	if (!wts->binder_boost_depth)
+		return;
+
+	get_entry_instr(BINDER_RESTORE_PRIORITY_HOOK);
+	if (!--wts->binder_boost_depth && wts->boost == TASK_BOOST_STRICT_MAX)
+		wts->boost = wts->binder_saved_boost;
 	update_instruction_data(BINDER_RESTORE_PRIORITY_HOOK);
 }
 
@@ -1667,6 +1746,9 @@ void walt_cfs_init(void)
 
 	register_trace_android_vh_binder_set_priority(binder_set_priority_hook, NULL);
 	register_trace_android_vh_binder_restore_priority(binder_restore_priority_hook, NULL);
+	register_trace_android_vh_rust_binder_set_priority(rust_binder_set_priority_hook, NULL);
+	register_trace_android_vh_rust_binder_restore_priority(rust_binder_restore_priority_hook,
+			NULL);
 
 	register_trace_android_rvh_check_preempt_wakeup_fair(walt_cfs_check_preempt_wakeup_fair,
 			NULL);

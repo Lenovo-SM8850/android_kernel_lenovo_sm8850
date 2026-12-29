@@ -3016,6 +3016,8 @@ static inline void __sched_fork_init(struct task_struct *p)
 	wts->boost_period	= false;
 	wts->low_latency	= false;
 	wts->iowaited		= false;
+	wts->binder_boost_depth	= 0;
+	wts->binder_saved_boost	= 0;
 	wts->load_boost		= 0;
 	wts->boosted_task_load	= 0;
 	wts->reduce_mask	= CPU_MASK_ALL;

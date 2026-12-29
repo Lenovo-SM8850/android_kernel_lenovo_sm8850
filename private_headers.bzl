@@ -4,6 +4,7 @@ load("//build/kernel/kleaf:kernel.bzl", "ddk_headers")
 def define_private_headers():
     # Preserve include paths for explicitly declared module-private headers.
     headers = [
+        ("//common:drivers/android/binder/rust_binder.h", "drivers/android/binder/rust_binder.h"),
         ("//common:drivers/android/binder_alloc.h", "drivers/android/binder_alloc.h"),
         ("//common:drivers/android/binder_internal.h", "drivers/android/binder_internal.h"),
         ("//common:drivers/android/binder_trace.h", "drivers/android/binder_trace.h"),

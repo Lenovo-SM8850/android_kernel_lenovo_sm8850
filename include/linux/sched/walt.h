@@ -143,6 +143,8 @@ struct walt_task_struct {
 	struct list_head		grp_list;
 	u64				cpu_cycles;
 	bool				iowaited;
+	u8				binder_boost_depth;
+	u8				binder_saved_boost;
 	int				prev_on_rq;
 	int				prev_on_rq_cpu;
 	struct list_head		mvp_list;
