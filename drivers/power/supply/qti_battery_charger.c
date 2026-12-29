@@ -4943,7 +4943,7 @@ static void lenovo_chg_monitor_work(struct work_struct *work)
 			gpiod_set_value_cansleep(bcdev->usb2_burn_en, 1);
 	}
 	type = get_usb_type_name(usb->prop[USB_REAL_TYPE]);
-	pr_info("TYPE = [%s,%d,%d], VBUS = [%d,%d], USB_TEMP = [%d,%d], BATT_TEMP = %d, BATT_EXSIT = %d, GPIO:[%d,%d]\n",
+	pr_debug("TYPE = [%s,%d,%d], VBUS = [%d,%d], USB_TEMP = [%d,%d], BATT_TEMP = %d, BATT_EXSIT = %d, GPIO:[%d,%d]\n",
 		type, usb_psy_desc.type, wls_psy_desc.type,
 		usb->prop[USB_VOLT_NOW], wls->prop[WLS_VOLT_NOW], t1, t2, bt, present,
 		bcdev->usb1_burn_en ? gpiod_get_value_cansleep(bcdev->usb1_burn_en) : -1,
