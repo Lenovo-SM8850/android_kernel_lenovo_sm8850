@@ -1,10 +1,15 @@
 [abi_symbol_list]
+  RUST_BINDER_LAYOUT
   __lruvec_stat_mod_folio
   __mm_reset_vma_seqcounts
   __root_device_register
   __traceiter_android_vh_gic_v3_suspend
+  __traceiter_android_vh_rust_binder_restore_priority
+  __traceiter_android_vh_rust_binder_set_priority
   __traceiter_android_vh_thermal_pm_notify_suspend
   __tracepoint_android_vh_gic_v3_suspend
+  __tracepoint_android_vh_rust_binder_restore_priority
+  __tracepoint_android_vh_rust_binder_set_priority
   __tracepoint_android_vh_thermal_pm_notify_suspend
   gether_attach_gadget
   gether_detach_gadget
